@@ -7,12 +7,12 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
-@Configuration
+@Configuration //서버가 켜질 보여주는 설정 게시판
 public class SecurityConfig {
 
     @Bean
     public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder(); // 암호화 도구 빈 등록
+        return new BCryptPasswordEncoder(); // 암호화 도구 BCryp 등록
     }
 
     @Bean
