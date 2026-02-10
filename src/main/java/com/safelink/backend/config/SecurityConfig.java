@@ -7,21 +7,28 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.security.crypto.password.PasswordEncoder;
 
-@Configuration //서버가 켜질 보여주는 설정 게시판
+@Configuration
 public class SecurityConfig {
 
     @Bean
     public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder(); // 암호화 도구 BCryp 등록
+        return new BCryptPasswordEncoder();
     }
 
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
-                .csrf(csrf -> csrf.disable()) // CSRF 보호 일단 끄기 (포스트맨 테스트용)
+                .csrf(csrf -> csrf.disable()) // API 테스트를 위해 CSRF 비활성화
                 .authorizeHttpRequests(auth -> auth
-                        .anyRequest().permitAll() // 모든 요청 허용 (일단 문 다 열어두기!)
+                        // 1. Swagger 관련 모든 경로 허용
+                        .requestMatchers("/swagger-ui/**", "/v3/api-docs/**", "/swagger-resources/**", "/webjars/**").permitAll()
+                        // 2. 로그인, 회원가입 API 허용 (프론트 연동 대비)
+                        .requestMatchers("/api/login", "/api/signup").permitAll()
+                        // 3. 그 외의 모든 요청은 일단 permitAll()로 두어 개발 편의성 확보
+                        // (나중에 보안이 중요해지면 .authenticated()로 바꾸면 됩니다!)
+                        .anyRequest().permitAll()
                 );
+
         return http.build();
     }
 }
