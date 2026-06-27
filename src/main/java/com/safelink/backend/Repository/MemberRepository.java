@@ -6,6 +6,8 @@ import java.util.Optional;
 
 // ★ class가 아니라 interface여야 합니다!
 // ★ <Member, String>이 빠지면 save, findByMembId를 못 씁니다.
+//repo는 이제 여기서 짠 자바 메서드를 sql이 이해할수 있게끔 한거
 public interface MemberRepository extends JpaRepository<Member, String> {
     Optional<Member> findByMembId(String membId);
 }
+//자 여기는 이제 그 엔티티쪽 Member를 전부 가져오라는건데 그중에서 membId라는 키를 줘서 가져오는거 다른애도 있지만 보통 membid가 유일해서

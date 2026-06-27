@@ -9,8 +9,10 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import java.time.LocalDateTime;
 import java.util.Optional;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID; // ✅ UUID 도구 추가
-
+// 여긴 이제 실제 로직이 있는 repo가 db조회하고 그 결과를 처리하는곳
 @Service
 public class MemberService {
     @Autowired
@@ -69,7 +71,13 @@ public class MemberService {
             member.setStatCd("1");
             member.setLockDt(null);
             memberRepository.save(member);
-            return new ApiResponse(true, member.getMembNm() + "님, 로그인 성공!");
+
+            Map<String, Object> data = new HashMap<>();
+            data.put("membSeq", member.getMembSeq());
+            data.put("membId", member.getMembId());
+            data.put("membNm", member.getMembNm());
+
+            return new ApiResponse(true, member.getMembNm() + "님, 로그인 성공!", data);
         } else {
             // 4. 실패 시 카운트 증가
             int failCount = member.getLgnFa() + 1;
