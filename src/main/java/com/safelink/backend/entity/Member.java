@@ -4,9 +4,10 @@ import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
 import java.time.LocalDateTime;
-
-@Entity
-@Table(name = "memb_mg") // 테이블 이름 확인!
+// 음 여기가 이제 db랑 직통 연결 1대1 연결하는곳 여기는 이제 실제 테이블 컬럼들이 들어있음
+//자바가 sql문을 모르니 java가 디비 테이블을 이해할수 있게끔 하는거고
+@Entity // 여기에 어노로 해놔야 서버가 인식함
+@Table(name = "memb_mg") // 이건 이제 db 테이블 보면 이름 저런애가 있음
 @Getter
 @Setter
 public class Member {
@@ -16,7 +17,7 @@ public class Member {
     @Column(name = "MEMB_SEQ")
     private Long membSeq;
 
-    @Column(name = "memb_id", length = 50, unique = true) // 디비버에 소문자로 되어있네요!
+    @Column(name = "MEMB_ID", length = 50, unique = true) //
     private String membId;
 
     @Column(name = "MEMB_PWD", length = 128, nullable = false)
@@ -34,7 +35,7 @@ public class Member {
     @Column(name = "CRE_DT") // 디비버엔 대문자!
     private LocalDateTime creDt;
 
-    @Column(name = "Lgn_FA") // 명세서엔 대문자 L, 소문자 gn이네요!
+    @Column(name = "LGN_FA") // 명세서엔 대문자 L, 소문자 gn이네요!
     private Integer lgnFa = 0;
 
     @Column(name = "LOCK_DT")
