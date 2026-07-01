@@ -40,7 +40,7 @@ jobs:
           mkdir -p ~/.ssh
           echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/safelink-key.pem
           chmod 600 ~/.ssh/safelink-key.pem
-          ssh-keyscan -H ${{ secrets.BE_EC2_HOST }} >> ~/.ssh/known_hosts
+         
 
       - name: 백엔드 EC2 배포
         run: |
