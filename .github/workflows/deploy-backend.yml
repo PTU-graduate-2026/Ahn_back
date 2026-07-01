@@ -1,0 +1,89 @@
+name: Deploy Backend
+
+on:
+  push:
+    branches:
+      - gwangyeon7
+      - dev
+      - main
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Java 17 설정
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Gradle 빌드
+        run: ./gradlew clean build -x test
+
+      - name: JAR/WAR 파일 확인
+        id: find-artifact
+        run: |
+          ARTIFACT=$(find build/libs -name "*.jar" -not -name "*plain*" | head -n 1)
+          if [ -z "$ARTIFACT" ]; then
+            ARTIFACT=$(find build/libs -name "*.war" | head -n 1)
+          fi
+          echo "artifact=$ARTIFACT" >> $GITHUB_OUTPUT
+          echo "파일: $ARTIFACT"
+
+      - name: SSH 키 설정
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/safelink-key.pem
+          chmod 600 ~/.ssh/safelink-key.pem
+          ssh-keyscan -H ${{ secrets.BE_EC2_HOST }} >> ~/.ssh/known_hosts
+
+      - name: 백엔드 EC2 배포
+        run: |
+          BUILD_NUM="${{ github.run_number }}"
+          ARTIFACT="${{ steps.find-artifact.outputs.artifact }}"
+          BE_HOST="${{ secrets.BE_EC2_HOST }}"
+          SSH_KEY=~/.ssh/safelink-key.pem
+
+          # 릴리스 디렉토리 생성
+          ssh -i $SSH_KEY ubuntu@$BE_HOST "mkdir -p ~/releases/$BUILD_NUM"
+
+          # JAR 업로드
+          rsync -az -e "ssh -i $SSH_KEY -o StrictHostKeyChecking=no" \
+            "$ARTIFACT" \
+            "ubuntu@$BE_HOST:~/releases/$BUILD_NUM/app.jar"
+
+          # 앱 중지 → 교체 → 시작
+          ssh -i $SSH_KEY ubuntu@$BE_HOST "
+            set -e
+
+            # 앱 중지
+            if systemctl is-active --quiet safelink 2>/dev/null; then
+              sudo systemctl stop safelink
+            else
+              PID=\$(lsof -ti:18080 2>/dev/null || true)
+              [ -n \"\$PID\" ] && kill \$PID && sleep 3 || true
+            fi
+
+            # JAR 교체
+            cp ~/releases/$BUILD_NUM/app.jar ~/app.jar
+
+            # 앱 시작
+            if systemctl is-enabled --quiet safelink 2>/dev/null; then
+              sudo systemctl start safelink
+            else
+              nohup java -jar ~/app.jar --server.port=18080 > ~/app.log 2>&1 &
+              echo \"PID: \$!\"
+            fi
+
+            # 오래된 릴리스 정리 (최신 5개 보관)
+            cd ~/releases && ls -1d */ 2>/dev/null | sort -n | head -n -5 | xargs -r rm -rf
+          "
+
+      - name: SSH 키 정리
+        if: always()
+        run: rm -f ~/.ssh/safelink-key.pem
