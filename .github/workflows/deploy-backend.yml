@@ -50,28 +50,4 @@ jobs:
 
           $SSH ubuntu@$BE_HOST "mkdir -p ~/releases/$BUILD_NUM"
 
-          rsync -az -e "ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no" \
-            "$ARTIFACT" \
-            "ubuntu@$BE_HOST:~/releases/$BUILD_NUM/app.jar"
-
-          $SSH ubuntu@$BE_HOST "
-            set -e
-            if systemctl is-active --quiet safelink 2>/dev/null; then
-              sudo systemctl stop safelink
-            else
-              PID=\$(lsof -ti:18080 2>/dev/null || true)
-              [ -n \"\$PID\" ] && kill \$PID && sleep 3 || true
-            fi
-            cp ~/releases/$BUILD_NUM/app.jar ~/app.jar
-            if systemctl is-enabled --quiet safelink 2>/dev/null; then
-              sudo systemctl start safelink
-            else
-              nohup java -jar ~/app.jar --server.port=18080 > ~/app.log 2>&1 &
-              echo \"PID: \$!\"
-            fi
-            cd ~/releases && ls -1d */ 2>/dev/null | sort -n | head -n -5 | xargs -r rm -rf
-          "
-
-      - name: SSH 키 정리
-        if: always()
-        run: rm -f ~/.ssh/safelink-key.pem
+          rsync
