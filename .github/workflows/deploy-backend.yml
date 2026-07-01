@@ -25,12 +25,16 @@ jobs:
       - name: Gradle 빌드
         run: ./gradlew clean build -x test
 
-      - name: JAR/WAR 파일 확인
+      - name: JAR 파일 확인
         id: find-artifact
         run: |
           ARTIFACT=$(find build/libs -name "*.jar" -not -name "*plain*" | head -n 1)
           if [ -z "$ARTIFACT" ]; then
             ARTIFACT=$(find build/libs -name "*.war" | head -n 1)
+          fi
+          if [ -z "$ARTIFACT" ]; then
+            echo "❌ 빌드 산출물을 찾을 수 없음"
+            exit 1
           fi
           echo "artifact=$ARTIFACT" >> $GITHUB_OUTPUT
           echo "파일: $ARTIFACT"
@@ -48,6 +52,60 @@ jobs:
           BE_HOST="${{ secrets.BE_EC2_HOST }}"
           SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
 
-          $SSH ubuntu@$BE_HOST "mkdir -p ~/releases/$BUILD_NUM"
+          $SSH ubuntu@$BE_HOST "mkdir -p /home/ubuntu/releases/$BUILD_NUM"
 
-          rsync
+          rsync -az -e "ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no" \
+            "$ARTIFACT" \
+            "ubuntu@$BE_HOST:/home/ubuntu/releases/$BUILD_NUM/app.jar"
+
+          $SSH ubuntu@$BE_HOST "
+            set -e
+            [ -f /home/ubuntu/app.jar ] && cp /home/ubuntu/app.jar /home/ubuntu/app.jar.backup || true
+            sudo systemctl stop safelink || true
+            cp /home/ubuntu/releases/$BUILD_NUM/app.jar /home/ubuntu/app.jar
+            sudo systemctl start safelink
+            cd /home/ubuntu/releases && ls -1d */ 2>/dev/null | sort -n | head -n -5 | xargs -r rm -rf
+            echo '✅ 배포 완료'
+          "
+
+      - name: 헬스체크
+        run: |
+          BE_HOST="${{ secrets.BE_EC2_HOST }}"
+          SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
+
+          $SSH ubuntu@$BE_HOST "
+            echo '⏳ 헬스체크 (최대 60초)...'
+            for i in \$(seq 1 12); do
+              if systemctl is-active --quiet safelink && \
+                 timeout 3 bash -c 'echo > /dev/tcp/localhost/18080' 2>/dev/null; then
+                echo '✅ 헬스체크 통과'
+                exit 0
+              fi
+              echo \"  \${i}/12 대기 중...\"
+              sleep 5
+            done
+            echo '❌ 헬스체크 실패'
+            exit 1
+          "
+
+      - name: 롤백 (헬스체크 실패 시)
+        if: failure()
+        run: |
+          BE_HOST="${{ secrets.BE_EC2_HOST }}"
+          SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
+
+          $SSH ubuntu@$BE_HOST "
+            echo '⏪ 롤백 시작...'
+            if [ -f /home/ubuntu/app.jar.backup ]; then
+              sudo systemctl stop safelink || true
+              cp /home/ubuntu/app.jar.backup /home/ubuntu/app.jar
+              sudo systemctl start safelink
+              echo '✅ 롤백 완료'
+            else
+              echo '⚠️ 백업 없음 — 롤백 불가'
+            fi
+          "
+
+      - name: SSH 키 정리
+        if: always()
+        run: rm -f ~/.ssh/safelink-key.pem
