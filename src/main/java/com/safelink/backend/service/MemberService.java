@@ -54,6 +54,7 @@ public class MemberService {
                 Member m = new Member();
                 m.setMembId(email);
                 m.setMembNm(name);
+                m.setMembEmail(email);
                 String salt = UUID.randomUUID().toString().substring(0, 8);
                 m.setSalt(salt);
                 m.setMembPwd(passwordEncoder.encode(UUID.randomUUID().toString() + salt));
