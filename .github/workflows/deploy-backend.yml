@@ -72,19 +72,20 @@ jobs:
         run: |
           BE_HOST="${{ secrets.BE_EC2_HOST }}"
           SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
-
           $SSH ubuntu@$BE_HOST "
-            echo '⏳ 헬스체크 (최대 60초)...'
-            for i in \$(seq 1 12); do
-              if systemctl is-active --quiet safelink && \
-                 timeout 3 bash -c 'echo > /dev/tcp/localhost/18080' 2>/dev/null; then
-                echo '✅ 헬스체크 통과'
+            echo '⏳ 30초 대기 (Spring Boot 기동)...'
+            sleep 30
+            echo '⏳ 헬스체크 (최대 90초)...'
+            for i in \$(seq 1 18); do
+              HTTP_CODE=\$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://localhost:18080/ 2>/dev/null || echo '000')
+              if systemctl is-active --quiet safelink && [ \"\$HTTP_CODE\" != '000' ]; then
+                echo '✅ 헬스체크 통과 (HTTP '\$HTTP_CODE')'
                 exit 0
               fi
-              echo \"  \${i}/12 대기 중...\"
+              echo \"  \${i}/18 — HTTP \$HTTP_CODE, 5초 후 재시도...\"
               sleep 5
             done
-            echo '❌ 헬스체크 실패'
+            echo '❌ 헬스체크 실패 (총 2분 초과)'
             exit 1
           "
 
