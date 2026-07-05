@@ -2,7 +2,7 @@ package com.safelink.backend.service;
 
 import com.safelink.backend.dto.ApiResponse;
 import com.safelink.backend.entity.Member;
-import com.safelink.backend.repository.MemberRepository;
+import com.safelink.backend.Repository.MemberRepository;  // R 대문자
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
