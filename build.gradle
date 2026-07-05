@@ -26,6 +26,13 @@ repositories {
 dependencies {
     // Spring Boot Starters
     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.boot:spring-boot-starter-mail'  // 추가
+
+    // 나머지는 그대로
+    // Spring Boot Starters
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
     implementation 'org.springframework.boot:spring-boot-starter-web' // 'webmvc' 대신 'web'을 쓰는 것이 정석입니다.
     implementation 'org.springframework.boot:spring-boot-starter-security'
 
