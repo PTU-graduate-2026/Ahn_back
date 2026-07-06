@@ -11,6 +11,7 @@ import org.springframework.web.client.RestTemplate;
 import java.time.LocalDateTime;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Optional;
 import java.util.UUID;
 
 @Service
@@ -73,6 +74,16 @@ public class MemberService {
         } catch (Exception e) {
             return new ApiResponse(false, "Google 로그인 실패: " + e.getMessage());
         }
+    }
+
+    public ApiResponse findId(String membNm, String membEmail) {
+        Optional<Member> memberOpt = memberRepository.findFirstByMembNmAndMembEmail(membNm, membEmail);
+        if (memberOpt.isEmpty()) {
+            return new ApiResponse(false, "일치하는 회원 정보가 없습니다.");
+        }
+        Map<String, Object> data = new HashMap<>();
+        data.put("membId", memberOpt.get().getMembId());
+        return new ApiResponse(true, "아이디를 찾았습니다.", data);
     }
 
     @Transactional

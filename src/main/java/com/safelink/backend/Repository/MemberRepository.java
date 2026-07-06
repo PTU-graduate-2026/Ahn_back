@@ -10,5 +10,7 @@ import java.util.Optional;
 public interface MemberRepository extends JpaRepository<Member, String> {
     Optional<Member> findByMembId(String membId);
     Optional<Member> findFirstByMembEmail(String membEmail); // 추가
+    Optional<Member> findFirstByMembEmailOrderByMembSeqDesc(String membEmail);
+    Optional<Member> findFirstByMembNmAndMembEmail(String membNm, String membEmail);
 }
 //자 여기는 이제 그 엔티티쪽 Member를 전부 가져오라는건데 그중에서 membId라는 키를 줘서 가져오는거 다른애도 있지만 보통 membid가 유일해서

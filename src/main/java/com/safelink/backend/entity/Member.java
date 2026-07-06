@@ -44,6 +44,9 @@ public class Member {
     @Column(name = "STAT_CD", length = 1)
     private String statCd = "1";
 
+    @Transient
+    private String provider;
+
     @PrePersist
     public void prePersist() {
         if (this.creDt == null) this.creDt = LocalDateTime.now();
