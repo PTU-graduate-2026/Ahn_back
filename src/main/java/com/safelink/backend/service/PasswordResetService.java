@@ -45,7 +45,7 @@ public class PasswordResetService {
         if (email == null || email.isBlank()) {
             return new ApiResponse(false, "이메일을 입력해주세요.");
         }
-        Optional<Member> memberOpt = memberRepository.findByMembEmail(email);
+        Optional<Member> memberOpt = memberRepository.findFirstByMembEmail(email);
         if (memberOpt.isPresent()) {
             String token = UUID.randomUUID().toString();
             tokenStore.put(token, new TokenEntry(email));
@@ -78,7 +78,7 @@ public class PasswordResetService {
             tokenStore.remove(token);
             return new ApiResponse(false, "링크가 만료되었거나 유효하지 않습니다.");
         }
-        Optional<Member> memberOpt = memberRepository.findByMembEmail(entry.email);
+        Optional<Member> memberOpt = memberRepository.findFirstByMembEmail(entry.email);
         if (memberOpt.isEmpty()) {
             return new ApiResponse(false, "회원 정보를 찾을 수 없습니다.");
         }
