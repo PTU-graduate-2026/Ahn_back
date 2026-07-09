@@ -502,6 +502,8 @@ public class SbomFileService {
             analyzeFile(filePath, originalName, fileSeq);
             updateFileStatus(fileSeq, "DONE");
         } catch (Exception e) {
+            System.err.println("[SBOM ANALYSIS FAILED] fileSeq=" + fileSeq + " error=" + e.getMessage());
+            e.printStackTrace();
             updateFileStatus(fileSeq, "FAILED");
         }
     }
@@ -569,7 +571,7 @@ public class SbomFileService {
 
     private void runSyft(Path sourceDir, Path outputSbomPath) throws IOException, InterruptedException {
         ProcessBuilder pb = new ProcessBuilder(
-                "syft",
+                "/usr/local/bin/syft",
                 sourceDir.toString(),
                 "-o",
                 "cyclonedx-json=" + outputSbomPath
@@ -587,7 +589,7 @@ public class SbomFileService {
     private int runGrype(String sbomPath, Long fileSeq) throws IOException, InterruptedException {
         // Grype 실행 (JSON 형식으로 결과 받기)
         ProcessBuilder pb = new ProcessBuilder(
-                "grype", "sbom:" + sbomPath, "-o", "json"
+                "/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json"
         );
         pb.redirectErrorStream(true);
         Process process = pb.start();
