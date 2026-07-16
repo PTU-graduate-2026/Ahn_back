@@ -1,0 +1,6 @@
+build/
+.gradle/
+*.pem
+.env
+.git/
+node_modules/

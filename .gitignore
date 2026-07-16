@@ -8,6 +8,7 @@ build/
 
 ### Custom Secrets ###
 # application.properties
+.env
 
 ### STS ###
 .apt_generated
