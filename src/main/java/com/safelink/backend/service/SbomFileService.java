@@ -602,6 +602,7 @@ public class SbomFileService {
         ProcessBuilder pb = new ProcessBuilder(
                 "/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json"
         );
+        pb.environment().put("GRYPE_DB_CACHE_DIR", "/mnt/grype-cache");
         pb.redirectErrorStream(true);
         Process process = pb.start();
         String output = readProcessOutput(process.getInputStream());
@@ -1136,6 +1137,7 @@ public class SbomFileService {
 
     private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, Set<String> existingIds) throws Exception {
         ProcessBuilder pb = new ProcessBuilder("/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json");
+        pb.environment().put("GRYPE_DB_CACHE_DIR", "/mnt/grype-cache");
         pb.redirectErrorStream(true);
         Process process = pb.start();
         String output = readProcessOutput(process.getInputStream());
