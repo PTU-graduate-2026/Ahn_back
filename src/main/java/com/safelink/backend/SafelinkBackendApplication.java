@@ -1,12 +1,14 @@
 package com.safelink.backend;
 
-import jakarta.annotation.PostConstruct; // 1. 추가: 시작하자마자 실행할 도구
+import jakarta.annotation.PostConstruct;
 import org.springframework.boot.SpringApplication;
 import org.springframework.boot.autoconfigure.SpringBootApplication;
+import org.springframework.scheduling.annotation.EnableScheduling;
 
 import java.util.TimeZone; // 2. 추가: 시간대 설정 도구
 
 @SpringBootApplication
+@EnableScheduling
 public class SafelinkBackendApplication {
 
     // 🔥 3. 추가된 부분: 이 메서드가 우리 서버의 시계를 한국으로 고정합니다.
