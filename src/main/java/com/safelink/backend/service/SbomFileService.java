@@ -611,8 +611,9 @@ public class SbomFileService {
             throw new RuntimeException("Grype 실행 실패: " + output);
         }
 
-        // 결과 JSON 파싱
-        ObjectMapper mapper = new ObjectMapper();
+        // 결과 JSON 파싱 (Leading zeroes 허용)
+        ObjectMapper mapper = new ObjectMapper()
+                .configure(com.fasterxml.jackson.core.JsonParser.Feature.ALLOW_NUMERIC_LEADING_ZEROS, true);
         JsonNode root = mapper.readTree(output);
         JsonNode matches = root.path("matches");
 
@@ -1071,7 +1072,7 @@ public class SbomFileService {
 
     // ===== 패키지 모니터링 =====
 
-    @Scheduled(cron = "0 0 9 * * *") // 매일 오전 9시
+    @Scheduled(initialDelay = 30000, fixedDelay = Long.MAX_VALUE) // 테스트용: 서버 시작 30초 후 1회 실행
     public void monitorForNewVulnerabilities() {
         System.out.println("[모니터링] 새 취약점 탐지 시작");
         List<SbomFile> files = sbomFileRepository.findByStatus("DONE");
@@ -1140,7 +1141,8 @@ public class SbomFileService {
         String output = readProcessOutput(process.getInputStream());
         process.waitFor();
 
-        ObjectMapper mapper = new ObjectMapper();
+        ObjectMapper mapper = new ObjectMapper()
+                .configure(com.fasterxml.jackson.core.JsonParser.Feature.ALLOW_NUMERIC_LEADING_ZEROS, true);
         JsonNode root = mapper.readTree(output);
         JsonNode matches = root.path("matches");
 
