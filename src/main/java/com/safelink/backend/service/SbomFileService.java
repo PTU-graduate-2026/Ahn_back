@@ -7,10 +7,15 @@ import com.safelink.backend.dto.ApiResponse;
 import com.safelink.backend.entity.SbomComponent;
 import com.safelink.backend.entity.SbomFile;
 import com.safelink.backend.entity.ScanResult;
+import com.safelink.backend.Repository.MemberRepository;
 import com.safelink.backend.Repository.SbomComponentRepository;
 import com.safelink.backend.Repository.SbomFileRepository;
 import com.safelink.backend.Repository.ScanResultRepository;
+import com.safelink.backend.entity.Member;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.mail.SimpleMailMessage;
+import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
 import org.w3c.dom.Document;
@@ -54,6 +59,12 @@ public class SbomFileService {
 
     @Autowired
     private ScanResultRepository scanResultRepository;
+
+    @Autowired
+    private MemberRepository memberRepository;
+
+    @Autowired
+    private JavaMailSender mailSender;
 
     public ApiResponse uploadFile(MultipartFile file, Long membSeq) {
         try {
@@ -1056,5 +1067,131 @@ public class SbomFileService {
 
     private String readProcessOutput(InputStream inputStream) throws IOException {
         return new String(inputStream.readAllBytes());
+    }
+
+    // ===== 패키지 모니터링 =====
+
+    @Scheduled(cron = "0 0 9 * * *") // 매일 오전 9시
+    public void monitorForNewVulnerabilities() {
+        System.out.println("[모니터링] 새 취약점 탐지 시작");
+        List<SbomFile> files = sbomFileRepository.findByStatus("DONE");
+        for (SbomFile sbomFile : files) {
+            try {
+                checkAndNotifyIfNewVulns(sbomFile);
+            } catch (Exception e) {
+                System.err.println("[모니터링 오류] fileSeq=" + sbomFile.getFileSeq() + " " + e.getMessage());
+            }
+        }
+        System.out.println("[모니터링] 완료");
+    }
+
+    private void checkAndNotifyIfNewVulns(SbomFile sbomFile) throws Exception {
+        String filePath = sbomFile.getFilePath();
+        if (filePath == null || !new File(filePath).exists()) {
+            System.out.println("[모니터링] 파일 없음, 스킵: fileSeq=" + sbomFile.getFileSeq());
+            return;
+        }
+
+        String fileNm = sbomFile.getFileNm() == null ? "" : sbomFile.getFileNm().toLowerCase();
+        Path tempExtractDir = null;
+        Path tempSbomFile = null;
+        String grypeTarget;
+
+        try {
+            if (fileNm.endsWith(".zip")) {
+                tempExtractDir = Files.createTempDirectory("sbom-monitor-");
+                unzipSafely(Path.of(filePath), tempExtractDir);
+                tempSbomFile = Files.createTempFile("syft-monitor-", ".json");
+                runSyft(tempExtractDir, tempSbomFile);
+                grypeTarget = tempSbomFile.toString();
+            } else {
+                grypeTarget = filePath;
+            }
+
+            // 기존 vulnId 목록
+            Set<String> existingIds = scanResultRepository.findByFileSeq(sbomFile.getFileSeq())
+                    .stream()
+                    .map(ScanResult::getVulnId)
+                    .filter(id -> id != null && !id.isBlank())
+                    .collect(Collectors.toSet());
+
+            // Grype 재실행 → 새 취약점만 필터링
+            List<ScanResult> newResults = runGrypeForMonitoring(grypeTarget, sbomFile.getFileSeq(), existingIds);
+
+            if (!newResults.isEmpty()) {
+                scanResultRepository.saveAll(newResults);
+                sendMonitoringAlert(sbomFile, newResults);
+                System.out.println("[모니터링] fileSeq=" + sbomFile.getFileSeq() + " 새 취약점 " + newResults.size() + "개");
+            }
+        } finally {
+            if (tempSbomFile != null) Files.deleteIfExists(tempSbomFile);
+            if (tempExtractDir != null) {
+                try (var stream = Files.walk(tempExtractDir)) {
+                    stream.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+                }
+            }
+        }
+    }
+
+    private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, Set<String> existingIds) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder("/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json");
+        pb.redirectErrorStream(true);
+        Process process = pb.start();
+        String output = readProcessOutput(process.getInputStream());
+        process.waitFor();
+
+        ObjectMapper mapper = new ObjectMapper();
+        JsonNode root = mapper.readTree(output);
+        JsonNode matches = root.path("matches");
+
+        List<ScanResult> newResults = new ArrayList<>();
+        for (JsonNode match : matches) {
+            JsonNode vulnerability = match.path("vulnerability");
+            String vulnId = vulnerability.path("id").asText("");
+            if (existingIds.contains(vulnId)) continue; // 이미 알고 있는 취약점
+
+            ScanResult result = new ScanResult();
+            result.setFileSeq(fileSeq);
+            result.setVulnId(vulnId);
+            result.setCveId(findCveId(match));
+            result.setSource(vulnerability.path("dataSource").asText(""));
+            result.setPkgName(match.path("artifact").path("name").asText());
+            result.setPkgType(match.path("artifact").path("type").asText(""));
+            result.setPkgVersion(match.path("artifact").path("version").asText());
+            result.setSeverity(vulnerability.path("severity").asText());
+            result.setFixedVer(vulnerability.path("fix").path("versions").path(0).asText(""));
+            newResults.add(result);
+        }
+        return newResults;
+    }
+
+    private void sendMonitoringAlert(SbomFile sbomFile, List<ScanResult> newResults) {
+        Member member = memberRepository.findByMembSeq(sbomFile.getMembSeq()).orElse(null);
+        if (member == null || member.getMembEmail() == null) return;
+
+        long critical = newResults.stream().filter(r -> "Critical".equalsIgnoreCase(r.getSeverity())).count();
+        long high = newResults.stream().filter(r -> "High".equalsIgnoreCase(r.getSeverity())).count();
+        long medium = newResults.stream().filter(r -> "Medium".equalsIgnoreCase(r.getSeverity())).count();
+
+        StringBuilder body = new StringBuilder();
+        body.append("안녕하세요 ").append(member.getMembNm()).append("님,\n\n");
+        body.append("파일 '").append(sbomFile.getFileNm()).append("'에서\n");
+        body.append("새로운 취약점 ").append(newResults.size()).append("개가 발견되었습니다.\n\n");
+        if (critical > 0) body.append("  - CRITICAL: ").append(critical).append("개\n");
+        if (high > 0)     body.append("  - HIGH:     ").append(high).append("개\n");
+        if (medium > 0)   body.append("  - MEDIUM:   ").append(medium).append("개\n");
+        body.append("\n대시보드에서 전체 결과를 확인하세요:\n");
+        body.append("https://zerocheck-sbom.store\n\n");
+        body.append("ZeroCheck SBOM 팀 드림");
+
+        try {
+            SimpleMailMessage message = new SimpleMailMessage();
+            message.setTo(member.getMembEmail());
+            message.setSubject("[ZeroCheck SBOM] 새로운 취약점 발견 - " + sbomFile.getFileNm());
+            message.setText(body.toString());
+            mailSender.send(message);
+        } catch (Exception e) {
+            System.err.println("[모니터링 이메일 실패] " + e.getMessage());
+        }
     }
 }

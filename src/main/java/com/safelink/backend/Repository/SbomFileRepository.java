@@ -7,5 +7,6 @@ import java.util.List;
 public interface SbomFileRepository extends JpaRepository<SbomFile, Long> {
     List<SbomFile> findAllByOrderByUploadDtDesc();
     List<SbomFile> findByMembSeqOrderByUploadDtDesc(Long membSeq);
+    List<SbomFile> findByStatus(String status);
 
 }
