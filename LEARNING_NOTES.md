@@ -1,0 +1,562 @@
+# Safelink 프로젝트 학습 노트
+
+> 면접/포트폴리오용 — "왜 이 기술을 썼고, 어떤 문제를 어떻게 해결했나"를 중심으로 작성.
+
+---
+
+## 1. 프로젝트 개요
+
+**Safelink**: SBOM(Software Bill of Materials) 파일 분석 서비스
+- ZIP 파일 업로드 → Syft로 SBOM 추출 → Grype로 취약점 분석 → 결과 리포트 제공
+- 팀 프로젝트 (본인 담당: 백엔드 전반 + 인프라/배포)
+
+**기술 스택**
+- Backend: Java 17 + Spring Boot 3.4.2
+- DB: MariaDB (AWS RDS)
+- ORM: Spring Data JPA
+- 보안: Spring Security
+- 문서화: Swagger (SpringDoc OpenAPI)
+- 배포: Docker + AWS EC2
+- CI/CD: GitHub Actions + Jenkins
+- 이메일: Spring Mail (Gmail SMTP)
+
+---
+
+## 2. Spring Boot 프로젝트 구조
+
+```
+src/main/java/com/safelink/backend/
+├── controller/     # HTTP 요청 받는 곳 (입구)
+├── service/        # 비즈니스 로직 (핵심)
+├── repository/     # DB 접근 (Spring Data JPA)
+├── entity/         # DB 테이블과 매핑되는 Java 클래스
+├── dto/            # 요청/응답 데이터 형태 정의
+└── config/         # 설정 (Security, Swagger 등)
+```
+
+### 왜 이렇게 나누나 (레이어드 아키텍처)
+각 계층이 역할이 명확히 분리됨 → 유지보수가 쉬움.
+예: DB를 MariaDB에서 PostgreSQL로 바꿔도 Repository만 수정하면 됨.
+Controller는 "무엇을 받았나"만, Service는 "어떻게 처리하나"만, Repository는 "어떻게 저장하나"만 알면 됨.
+
+---
+
+## 3. Spring Data JPA
+
+### JPA가 뭔가
+SQL을 직접 쓰지 않고 Java 객체(Entity)로 DB를 다루는 방식.
+`@Entity` 어노테이션이 붙은 클래스가 DB 테이블과 1:1 매핑됨.
+
+```java
+@Entity
+public class Member {
+    @Id
+    @GeneratedValue(strategy = GenerationType.IDENTITY)
+    private Long membSeq;   // AUTO_INCREMENT PK
+
+    private String membId;
+    private String membPw;
+    private String email;
+}
+```
+
+### Spring Data JPA의 장점
+Repository 인터페이스만 만들면 기본 CRUD가 자동으로 생성됨.
+메서드 이름만으로 쿼리를 만들어줌:
+
+```java
+public interface MemberRepository extends JpaRepository<Member, Long> {
+    Optional<Member> findByMembId(String membId);   // SELECT * FROM member WHERE memb_id = ?
+    Optional<Member> findByEmail(String email);
+}
+```
+
+---
+
+## 4. Spring Security
+
+### 왜 쓰는가
+로그인/인증/권한 체크를 직접 구현하면 보안 취약점이 생기기 쉬움.
+Spring Security가 검증된 보안 처리를 제공함.
+
+### 핵심 개념
+- **SecurityFilterChain**: 모든 HTTP 요청이 통과하는 필터 체인. 여기서 어떤 경로는 로그인 없이 허용, 어떤 경로는 인증 필요를 설정함.
+- **BCryptPasswordEncoder**: 비밀번호를 해시해서 저장. 같은 비밀번호도 매번 다른 해시값이 나와서 안전함 (Rainbow Table 공격 방어).
+- **CORS 설정**: 프론트엔드 도메인에서 API 호출을 허용하는 설정.
+
+```java
+@Bean
+public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
+    http
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers("/api/login", "/api/signup").permitAll()  // 로그인/회원가입은 허용
+            .anyRequest().authenticated()                               // 나머지는 인증 필요
+        )
+        .csrf(csrf -> csrf.disable());  // REST API라서 CSRF 비활성화
+    return http.build();
+}
+```
+
+> **실제로는 한동안 `.anyRequest().permitAll()`로 되어 있었음** (개발 편의성 때문에 임시로 열어둔 채 방치). 왜 문제였고 어떻게 고쳤는지는 [14번 섹션](#14-세션-기반-인증--idor-파일-소유권-검증-도입) 참고.
+
+---
+
+## 5. SBOM 분석 기능 (핵심 기능)
+
+### SBOM이 뭔가
+Software Bill of Materials — 소프트웨어에 포함된 컴포넌트/라이브러리 목록.
+어떤 오픈소스를 쓰고 있는지 파악해서 취약점을 찾는 데 씀.
+
+### 처리 흐름
+```
+사용자 ZIP 업로드
+    → 임시 디렉토리에 압축 해제
+    → Syft 실행 (SBOM 추출)
+    → Grype 실행 (취약점 스캔)
+    → 결과 DB 저장
+    → 임시 파일 삭제
+```
+
+### 임시 파일 누수 문제
+처음에 분석 후 임시 디렉토리를 삭제하는 코드가 없었음.
+서버에 파일이 쌓이다가 디스크 풀나는 문제 발생 가능.
+`finally` 블록에서 항상 삭제하도록 수정:
+
+```java
+Path tempDir = Files.createTempDirectory("safelink-");
+try {
+    // 분석 로직
+} finally {
+    FileUtils.deleteDirectory(tempDir.toFile());  // 성공/실패 상관없이 항상 삭제
+}
+```
+
+**면접 포인트**: "리소스 관리를 신경 썼습니다. 예외가 발생해도 임시 파일이 쌓이지 않도록 try-finally로 정리 코드를 보장했습니다."
+
+### nginx 파일 업로드 용량 제한
+대용량 ZIP 업로드 시 nginx에서 `413 Request Entity Too Large` 에러 발생.
+Spring Boot 설정뿐만 아니라 nginx에서도 허용 용량을 늘려야 함:
+
+```nginx
+# nginx.conf
+client_max_body_size 100M;
+```
+
+```yaml
+# application.yml
+spring:
+  servlet:
+    multipart:
+      max-file-size: 100MB
+      max-request-size: 100MB
+```
+
+**배운 것**: 요청이 Spring Boot까지 가기 전에 nginx가 먼저 거름. 설정은 두 곳 다 해야 함.
+
+---
+
+## 6. 이메일 기능 (비밀번호 재설정 / 아이디 찾기)
+
+### 왜 Gmail SMTP를 썼나
+SendGrid 같은 유료 서비스 대신 Gmail을 쓰면 무료로 이메일 발송 가능.
+단, Gmail 계정 비밀번호가 아닌 **앱 비밀번호**를 발급받아서 써야 함.
+(Google 보안 정책상 2차 인증 계정은 직접 비밀번호로 SMTP 접속 불가)
+
+```yaml
+spring:
+  mail:
+    host: smtp.gmail.com
+    port: 587
+    username: ${GMAIL_USERNAME}
+    password: ${GMAIL_APP_PASSWORD}  # 앱 비밀번호 (16자리)
+    properties:
+      mail.smtp.auth: true
+      mail.smtp.starttls.enable: true
+```
+
+### 비밀번호 재설정 흐름
+```
+1. 사용자 이메일 입력
+2. 랜덤 토큰 생성 → DB 저장 (만료시간 포함)
+3. 토큰 포함한 링크를 이메일로 발송
+4. 사용자가 링크 클릭 → 토큰 유효성 검증
+5. 새 비밀번호 입력 → BCrypt 해시 후 저장
+6. 사용한 토큰 삭제
+```
+
+**보안 포인트**: 토큰에 만료시간을 두는 이유 — 토큰이 유출됐을 때 무기한 유효하면 안 되기 때문.
+
+---
+
+## 7. Google OAuth 로그인
+
+### OAuth가 뭔가
+"구글 계정으로 로그인" 버튼을 구현하는 방법.
+사용자가 우리 서비스에 구글 비밀번호를 주는 게 아니라, 구글에서 인증하고 "이 사용자가 맞습니다"를 확인해줌.
+
+### 흐름
+```
+1. 프론트 → Google 로그인 페이지로 이동
+2. 사용자 구글 계정으로 로그인
+3. Google → 우리 서버로 id_token 전달
+4. 우리 서버 → Google API로 id_token 검증
+5. 구글 계정 정보(이메일 등) 추출 → 우리 DB에서 계정 찾기 or 생성
+6. 세션/토큰 발급 후 로그인 처리
+```
+
+---
+
+## 8. CI/CD (GitHub Actions + Jenkins)
+
+### 왜 CI/CD를 구축했나
+코드를 수정할 때마다 서버에 직접 접속해서 빌드/배포하는 건 시간 낭비고 실수하기 쉬움.
+CI/CD로 자동화하면 `git push`만 하면 자동으로 테스트→빌드→배포까지 됨.
+
+### GitHub Actions 역할
+- `main` 브랜치에 push되면 자동 실행
+- Gradle로 빌드 → JAR 파일 생성 → EC2에 SSH로 전송 → 서버 재시작
+
+### SSH 타임아웃 문제
+GitHub Actions에서 EC2로 SSH 연결 시 타임아웃 발생.
+원인: **AWS 계정이 만료**되어 EC2가 중지됨.
+→ AWS Free tier는 계정 생성 후 6개월 또는 크레딧 소진 시 만료됨.
+
+**배운 것**: CI/CD 파이프라인 자체 문제가 아닌 인프라 문제일 수 있음. 에러 메시지만 보지 말고 인프라 상태도 함께 확인해야 함.
+
+### Jenkins 역할
+더 복잡한 파이프라인 (빌드 → 테스트 → 스테이징 배포 → 프로덕션 배포)을 Jenkinsfile로 관리.
+
+```groovy
+pipeline {
+    agent any
+    stages {
+        stage('Build') { ... }
+        stage('Test') { ... }
+        stage('Deploy') { ... }
+    }
+}
+```
+
+---
+
+## 9. Docker
+
+### 왜 Docker를 쓰는가
+"내 컴퓨터에서는 되는데 서버에서 안 된다"는 문제를 없애줌.
+Docker 이미지에 앱 실행에 필요한 것(JDK, 설정 등)을 다 담아서, 어디서나 같은 환경으로 실행.
+
+```dockerfile
+FROM openjdk:17-jdk-slim
+COPY build/libs/*.jar app.jar
+ENTRYPOINT ["java", "-jar", "/app.jar"]
+```
+
+### docker-compose
+여러 컨테이너(백엔드 앱 + DB)를 한 번에 관리:
+
+```yaml
+services:
+  app:
+    build: .
+    ports:
+      - "8080:8080"
+    depends_on:
+      - db
+  db:
+    image: mariadb:10.11
+    environment:
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}
+```
+
+---
+
+## 10. @Scheduled (모니터링 자동화)
+
+Spring의 스케줄러로 특정 시간에 자동으로 코드 실행.
+
+```java
+// 매일 오전 9시에 모니터링 실행
+@Scheduled(cron = "0 0 9 * * *")
+public void runMonitoring() {
+    // 모니터링 로직
+}
+```
+
+### cron 표현식 읽는 법
+`0 0 9 * * *` → 초(0) 분(0) 시(9) 일(*) 월(*) 요일(*)
+= 매일 오전 9시 0분 0초
+
+**실수했던 것**: 처음에 `initialDelay = 30000, fixedDelay = Long.MAX_VALUE`로 설정 — 서버 시작 30초 후 한 번만 실행하는 테스트 모드로 두고 프로덕션에 배포할 뻔함. cron으로 변경해서 해결.
+
+---
+
+## 11. 환경변수 관리
+
+코드에 DB 비밀번호, API 키 등을 직접 쓰면 GitHub에 올라갈 때 노출됨.
+`application.yml`에서 환경변수로 참조:
+
+```yaml
+spring:
+  datasource:
+    url: ${DB_URL}
+    username: ${DB_USERNAME}
+    password: ${DB_PASSWORD}
+```
+
+`.env.example` 파일로 어떤 환경변수가 필요한지만 공유하고, 실제 값이 든 `.env`는 `.gitignore`에 추가.
+
+---
+
+## 12. 트러블슈팅 기록
+
+| 문제 | 원인 | 해결 |
+|------|------|------|
+| GitHub Actions SSH 타임아웃 | AWS 계정 만료 → EC2 중지 | AWS 계정 재활성화 |
+| ZIP 업로드 실패 (413 에러) | nginx 용량 제한 기본값 1MB | nginx + Spring Boot 둘 다 용량 설정 |
+| 분석 임시 파일 누수 | finally 블록 없음 | try-finally로 항상 삭제 보장 |
+| 모니터링이 하루에 한 번만 | initialDelay 설정 그대로 배포 | cron 표현식으로 변경 |
+| 로그인 응답에 membSeq 누락 | DTO에 필드 안 넣음 | DTO에 membSeq 추가 |
+| /api/dashboard/summary 404 | URL 매핑 오류 | Controller RequestMapping 수정 |
+| 프론트 API 주소 하드코딩 | 배포 환경에서 localhost 그대로 | 환경변수로 BASE_URL 분리 |
+| Grype DB 다운로드 중 "No space left on device" | EC2 루트 볼륨(8GiB)이 Grype DB(~1.7GB)를 수용 불가 | 별도 2GiB EBS 볼륨 생성 후 심볼릭 링크로 캐시 경로 분리 |
+| CI/CD 배포 후 롤백 반복 | t3.micro에서 Spring Boot 기동이 60초 초과 | 헬스체크 대기 시간을 총 2분으로 늘리고 curl로 체크 방식 변경 |
+| 배포 후 DB 연결 실패 (Connection refused) | systemd에 환경변수 미설정으로 localhost:3306 시도 | systemd 서비스 파일에 `Environment=` 직접 주입 |
+| Google 로그인 404 | `/api/auth/google` 엔드포인트가 git에 커밋 안 됨 | 엔드포인트 재구현 후 커밋 |
+| Google 로그인 500 | 신규 회원 생성 시 `MEMB_EMAIL` 컬럼 미설정 | `setMembEmail(email)` 호출 추가 |
+| `fileSeq`만 알면 남의 SBOM 분석 결과 조회 가능 (IDOR) | 소유권 검증 없이 `fileSeq`만으로 조회 | 세션 기반 인증 + `requireOwnedFile`로 소유권 검증 ([14번](#14-세션-기반-인증--idor-파일-소유권-검증-도입)) |
+| `membSeq` 파라미터 생략 시 전체 회원 데이터 반환 | `findFilesForMember`가 null이면 전체 조회하도록 되어 있었음 | null 분기 제거, 세션값만 사용 |
+
+---
+
+## 13. 면접에서 쓸 수 있는 포인트
+
+**"레이어드 아키텍처를 적용했습니다"**
+> Controller/Service/Repository를 분리해서 각 계층의 역할을 명확히 했습니다. 덕분에 DB 관련 변경이 생겨도 Repository 계층만 수정하면 됩니다.
+
+**"CI/CD 파이프라인을 직접 구축했습니다"**
+> GitHub Actions로 push 시 자동 빌드/배포를 구성했습니다. 배포 자동화로 수동 배포 실수를 없앴습니다.
+
+**"보안을 고려한 개발을 했습니다"**
+> 비밀번호는 BCrypt로 해시 저장, API 키는 환경변수로 분리, Spring Security로 인증/인가를 처리했습니다.
+
+**"장애 격리를 고려했습니다"**
+> SBOM 분석 중 예외가 발생해도 임시 파일이 쌓이지 않도록 try-finally로 정리 코드를 보장했습니다.
+
+**"인프라 트러블슈팅 경험이 있습니다"**
+> CI/CD 파이프라인 SSH 타임아웃 발생 시, 코드 문제가 아닌 AWS 계정 만료로 EC2가 중지된 것을 파악하고 계정 재활성화로 해결했습니다.
+
+**"디스크/스토리지 문제를 진단하고 해결한 경험이 있습니다"**
+> Grype 취약점 DB(~1.7GB) 다운로드 시 EC2 루트 볼륨(8GiB)이 꽉 차는 문제가 발생했습니다. 볼륨 전체 확장(비용 부담) 대신, AWS 콘솔에서 2GiB EBS 볼륨을 별도로 생성해 연결하고 심볼릭 링크로 Grype 캐시 경로만 새 볼륨으로 우회시켰습니다. Grype 코드나 설정은 전혀 건드리지 않고 인프라 레벨에서만 해결한 사례입니다.
+
+**"CI/CD 헬스체크 설계 경험이 있습니다"**
+> t3.micro 환경에서 Spring Boot 기동 시간이 60초를 넘는 경우가 있어 헬스체크가 계속 실패했습니다. `/dev/tcp` 방식 대신 `curl`로 체크 방식을 바꾸고, 초기 30초 대기 + 최대 90초 추가 대기로 늘려서 해결했습니다. "서비스가 active 상태여도 포트가 아직 안 열려있을 수 있다"는 점을 직접 겪은 사례입니다.
+
+**"CI/CD 도입 후 환경변수 누락 문제를 해결했습니다"**
+> 기존 수동 배포에서는 셸 세션의 환경변수를 써서 DB 연결이 됐는데, GitHub Actions CI/CD 도입 후 systemd가 그 환경변수를 모르는 상태로 JAR을 실행해서 localhost:3306 연결 실패가 발생했습니다. 코드 재배포 없이 systemd 서비스 파일에 `Environment=` 항목으로 주입해서 해결했고, Spring Boot의 relaxed binding(`SPRING_DATASOURCE_URL` → `spring.datasource.url` 자동 매핑)을 활용했습니다.
+
+---
+
+## 14. 세션 기반 인증 + IDOR(파일 소유권 검증) 도입
+
+### 뭘 발견했나
+코드 리뷰 중 세 가지가 겹쳐서 "로그인 없이 남의 SBOM 분석 데이터를 볼 수 있는" 상태였다는 걸 확인함.
+
+1. `SecurityConfig`가 `.anyRequest().permitAll()`로 되어 있어서 `/api/**` 전체가 로그인 없이 열려 있었음.
+2. `SbomFileController`의 `getScanResults`/`getFileStatus`/`getComponents`/`getFixPlan`/`getPolicyResult`/`downloadFixedZip`이 `fileSeq` 하나만 받고 그 파일이 요청자 소유인지 전혀 확인하지 않았음 → 남의 `fileSeq`를 숫자만 바꿔가며 넣으면(IDOR) 전부 조회 가능.
+3. `getFiles`/`getDashboardSummary`는 `membSeq`를 `@RequestParam(required = false)`로 받았는데, 서비스 쪽 `findFilesForMember`가 `membSeq == null`이면 **전체 회원의 파일을 반환**하도록 되어 있었음. 즉 파라미터를 아예 생략하면 전체 유저의 분석 데이터가 한 번에 다 나옴 — IDOR보다 더 심한, ID 추측조차 필요 없는 전체 덤프.
+
+프론트도 같은 문제를 그대로 갖고 있었음: `currentUser.ts`가 로그인 후 받은 `membSeq`를 그냥 `localStorage`에 저장해두고, 그걸 그대로 요청 파라미터로 실어 보내는 구조였음. 즉 "인증"이 서버 세션이 아니라 브라우저에 저장된 숫자 하나였고, devtools로 그 값을 바꾸면 다른 사람 행세가 가능했음.
+
+### 왜 문제인가
+"내가 업로드한 SBOM 결과만 나만 볼 수 있어야 한다"는 이 서비스의 가장 기본적인 전제가 깨져 있었음. SBOM 분석 결과에는 회사/개인 프로젝트의 의존성 목록과 취약점 정보가 그대로 담기기 때문에, 이력서/포트폴리오에 올리기 전에 반드시 막아야 하는 수준이라고 판단.
+
+### 어떻게 고쳤나
+
+**1. 세션 기반 인증으로 전환**
+JWT 대신 `HttpSession`을 선택함. 서버가 한 대뿐이고(로드밸런싱 없음) Spring이 세션을 기본 지원해서 구현이 짧고, 이 프로젝트 규모에서 JWT까지 갈 이유가 없었음.
+
+```java
+// LoginController - 로그인/구글로그인 성공 시 세션에 membSeq 저장
+private void bindSessionIfSuccess(ApiResponse result, HttpServletRequest request) {
+    if (result.isSuccess() && result.getData() instanceof Map) {
+        Object membSeq = ((Map<?, ?>) result.getData()).get("membSeq");
+        if (membSeq != null) {
+            request.getSession(true).setAttribute("membSeq", ((Number) membSeq).longValue());
+        }
+    }
+}
+```
+
+**2. AuthInterceptor로 `/api/**` 전체를 세션 없으면 401**
+Spring Security의 인증 매니저를 새로 구성하는 대신, `HandlerInterceptor` 하나로 "세션에 membSeq 있는지"만 확인하는 가벼운 방식을 택함. 로그인/회원가입/구글로그인/아이디찾기/비번재설정만 예외로 열어둠.
+
+```java
+@Component
+public class AuthInterceptor implements HandlerInterceptor {
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        HttpSession session = request.getSession(false);
+        if (session == null || session.getAttribute("membSeq") == null) {
+            response.setStatus(401);
+            // ApiResponse 형태로 401 응답
+            return false;
+        }
+        return true;
+    }
+}
+```
+
+**3. fileSeq 엔드포인트마다 소유권 검증**
+`fileSeq`를 조회할 때마다 그 파일의 `membSeq`가 세션의 `membSeq`와 같은지 확인하는 공통 메서드를 하나 만들어서 모든 파일 조회 엔드포인트 앞단에 붙임.
+
+```java
+private SbomFile requireOwnedFile(Long fileSeq, Long requesterMembSeq) {
+    SbomFile file = sbomFileRepository.findById(fileSeq)
+            .orElseThrow(() -> new FileAccessDeniedException("파일 정보를 찾을 수 없습니다."));
+    if (!file.getMembSeq().equals(requesterMembSeq)) {
+        throw new FileAccessDeniedException("본인 소유의 파일만 조회할 수 있습니다.");
+    }
+    return file;
+}
+```
+존재하지 않는 fileSeq와 남의 fileSeq를 **똑같은 예외/메시지**로 처리함 — 응답 차이로 "이 번호는 존재는 한다"는 정보가 새어나가지 않게 하기 위함. `FileAccessDeniedException`은 `@RestControllerAdvice`에서 잡아 403으로 변환.
+
+**4. 전체 덤프 버그 제거**
+`findFilesForMember`의 "membSeq가 null이면 전체 반환" 분기를 없애고, 컨트롤러도 `membSeq`를 더 이상 클라이언트 파라미터로 받지 않고 세션에서만 꺼내도록 바꿈.
+
+**5. 프론트: localStorage 값을 인증 근거로 안 씀**
+`axiosInstance`에 `withCredentials: true`를 켜서 세션 쿠키(JSESSIONID)가 요청마다 자동으로 실리게 하고, `SbomApi.ts`에서 `membSeq`를 쿼리 파라미터/폼 필드로 직접 보내던 부분을 전부 제거함. `localStorage`의 `membSeq`는 이제 화면 표시용으로만 남고, 실제 신원 확인은 서버 세션이 함.
+
+**6. CORS도 같이 좁힘**
+`allowedOrigins("*")`는 `allowCredentials(true)`(세션 쿠키 전송)와 함께 쓸 수 없어서(브라우저가 차단) 어차피 손대야 했음. 처음엔 배포 서버 IP도 origin 목록에 넣었는데, 실제 배포 구조를 다시 확인해보니 nginx가 `/api/`를 백엔드로 프록시하는 구조라 운영 환경에서는 브라우저가 항상 프론트 origin 하나로만 요청함(same-origin, CORS 프리플라이트 자체가 안 걸림). 그래서 배포 origin은 빼고 프론트 dev 서버(`localhost:5173`, nginx 안 거치고 백엔드에 직접 요청하는 경우)만 남김. 프론트/백엔드가 별도 도메인으로 브라우저에서 직접 통신하게 되면 그때 추가하면 됨.
+
+### 알아둘 한계
+- (해결됨, 아래 14-1 참고) 처음엔 세션이 서버 메모리에만 있어서 재시작하면 로그인이 다 풀리는 문제가 있었음 — 로컬 개발 중 IntelliJ로 백엔드를 자주 재시작하다 보니 바로 체감돼서, Redis로 세션을 옮겨서 해결함.
+- `AuthInterceptor`는 "로그인했는지"만 확인하고 "이 사람이 이 리소스의 주인인지"는 각 서비스 메서드가 개별적으로 확인하는 구조라, 새 `fileSeq` 기반 엔드포인트를 추가할 때마다 `requireOwnedFile` 호출을 빼먹지 않도록 신경 써야 함(자동으로 강제되지 않음).
+- (해결됨, 16번 참고) CSRF는 한동안 비활성화 상태였음 — 세션 쿠키 기반 인증에서는 원래 CSRF 방어가 중요한데, REST API + 프론트가 별도 오리진이라는 점만 믿고 있었음. 이후 SPA용 쿠키 방식으로 재활성화함.
+
+### 14-1. (추가) 세션을 Redis로 이전 — 서버 재시작해도 로그인 유지
+
+**뭘 했나**: `HttpSession`이 기본적으로 서버 메모리(WAS의 세션 저장 영역)에만 있다 보니, 로컬에서 IntelliJ로 백엔드를 재시작할 때마다 로그인이 풀리는 걸 직접 겪었음. `spring-session-data-redis`를 추가해서 세션을 Redis에 저장하도록 바꿈.
+
+```gradle
+implementation 'org.springframework.boot:spring-boot-starter-data-redis'
+implementation 'org.springframework.session:spring-session-data-redis'
+```
+
+```properties
+spring.session.store-type=redis
+spring.data.redis.host=${REDIS_HOST:127.0.0.1}
+spring.data.redis.port=${REDIS_PORT:6379}
+server.servlet.session.timeout=1800s
+```
+
+**왜 이렇게 했나**: 로컬 개발 불편함이기도 하지만, 실제로는 운영 환경에서 더 중요한 문제임. 서버 메모리에만 세션이 있으면 배포(재시작)할 때마다 로그인해있던 모든 사용자가 강제 로그아웃됨. 서버를 여러 대로 늘렸을 때도 문제가 되는데(한 서버에 로그인했는데 다른 서버가 요청을 받으면 세션을 모름), Redis처럼 여러 서버가 공유하는 외부 저장소에 세션을 두면 두 문제 다 해결됨.
+
+**어떻게 동작하나**: `spring-session-data-redis`가 클래스패스에 있고 `spring.session.store-type=redis`가 설정되면, 스프링이 `HttpSession` 구현체를 Redis 기반으로 자동 교체함. 코드에서 `request.getSession()`을 쓰는 부분(`LoginController`, `AuthInterceptor`, `SbomFileController`)은 전혀 안 건드렸는데도 동작 방식만 바뀜 — Redis에 세션 데이터가 직렬화되어 저장되고, 쿠키에 담긴 세션 ID로 Redis에서 조회하는 방식.
+
+**알아둘 한계**: 배포 서버에도 Redis가 떠 있어야 함 — 로컬은 Homebrew로 이미 설치돼 있었지만, EC2에는 별도로 설치/설정이 필요할 수 있음(`REDIS_HOST` 환경변수로 위치 지정). Redis 자체가 다운되면 로그인 기능 전체가 죽는 새로운 단일 장애점(SPOF)이 생긴 것도 트레이드오프로 인지하고 있어야 함.
+
+**면접에서 말할 포인트**: "로컬 개발 중 백엔드를 재시작할 때마다 세션이 날아가는 걸 겪고, 이게 로컬 불편함이 아니라 운영 배포 시 전체 사용자 로그아웃, 서버 여러 대 운영 시 세션 불일치로 이어지는 문제라는 걸 파악했습니다. Spring Session + Redis로 세션 저장소를 외부화해서 해결했고, 기존 `HttpSession` 기반 코드는 전혀 수정하지 않고 설정만으로 교체할 수 있다는 점도 확인했습니다."
+
+### 면접에서 말할 포인트
+> "코드 리뷰 중에 `/api/**` 엔드포인트가 로그인 없이 `permitAll()`로 열려 있고, `fileSeq` 소유권 검증이 없어서 번호만 바꾸면 다른 사용자의 SBOM 취약점 분석 결과를 볼 수 있는 IDOR을 발견했습니다. 더 살펴보니 `membSeq` 파라미터를 생략하면 아예 전체 회원의 데이터가 한 번에 반환되는, IDOR보다 심한 전체 덤프 버그도 있었습니다. 세션 기반 인증(HttpSession)과 인터셉터로 로그인을 강제하고, 파일 조회마다 소유권을 검증하는 공통 메서드를 추가해서 막았습니다. 존재하지 않는 fileSeq와 남의 fileSeq를 같은 응답으로 처리해서 정보 노출도 최소화했습니다."
+
+---
+
+## 15. Grype 캐시 경로 하드코딩 - 로컬/배포 환경 이식성 버그
+
+### 뭘 발견했나
+위 IDOR 수정을 로컬에서 라이브 검증하던 중, 파일 업로드 후 분석이 계속 FAILED로 끝나는 걸 발견함. 로그를 보니 `GRYPE_DB_CACHE_DIR`가 `/mnt/grype-cache`로 하드코딩되어 있었음 — 이건 배포 서버(EC2)에 예전에 EBS 볼륨을 `/mnt`에 마운트해서 만든 경로("Grype DB 다운로드 중 No space left on device" 문제를 해결했던 그 트러블슈팅, 12번 항목 참고)인데, 로컬 macOS는 `/`(루트) 자체가 read-only라 `/mnt`를 만들 수조차 없어서 매번 분석이 실패했음.
+
+### 왜 문제인가
+당장은 로컬 개발이 막히는 문제였지만, 더 근본적으로는 "배포 환경 전제를 코드에 하드코딩해두면 다른 환경(로컬, 다른 개발자 PC, CI 등)에서 재현이 안 된다"는 이식성 문제. 새로 합류하는 팀원이 로컬에서 이 기능을 테스트하려 할 때마다 똑같이 막혔을 것.
+
+### 어떻게 고쳤나
+경로를 하드코딩하는 대신, 배포 환경 기본값(`/mnt/grype-cache`)을 유지하되 그 경로를 못 쓰는 환경이면 자동으로 홈 디렉토리 밑으로 대체하도록 함 — 별도 환경변수 설정 없이도 로컬/배포 둘 다 동작.
+
+```java
+@Value("${app.grype.cache-dir}")  // 기본값: /mnt/grype-cache (GRYPE_CACHE_DIR 환경변수로 오버라이드 가능)
+private String configuredGrypeCacheDir;
+
+private String resolveGrypeCacheDir() {
+    File configured = new File(configuredGrypeCacheDir);
+    boolean usable = (configured.exists() || configured.mkdirs()) && configured.canWrite();
+    if (usable) return configuredGrypeCacheDir;
+
+    // /mnt 자체가 read-only인 환경(로컬 macOS 등) -> 홈 디렉토리로 자동 대체
+    String fallback = System.getProperty("user.home") + "/.cache/grype";
+    new File(fallback).mkdirs();
+    return fallback;
+}
+```
+
+**왜 "환경변수로 로컬 값을 알려주기" 대신 자동 판단을 택했나**: 처음엔 `GRYPE_CACHE_DIR` 환경변수로 로컬/배포를 구분하려 했는데, 이러면 "배포할 때 이 환경변수 설정하는 걸 잊어버리면?"이라는 문제가 남음. 사람이 매번 기억해야 하는 설정 대신, 코드가 실제로 그 경로를 쓸 수 있는지 시도해보고 판단하게 만들면 실수할 여지 자체가 없어짐.
+
+### 알아둘 한계
+- 이 자동 판단은 첫 호출 시 한 번만 계산해서 캐싱함(`resolvedGrypeCacheDir` 필드) — 서버 실행 중에 마운트 상태가 바뀌는 경우는 고려 안 함(그럴 일이 거의 없어서 의도적으로 단순하게 둠).
+- `/usr/local/bin/syft`, `/usr/local/bin/grype` 실행 파일 경로는 여전히 하드코딩 상태. Apple Silicon 로컬 환경은 Homebrew가 `/opt/homebrew/bin`에 설치해서 심볼릭 링크를 수동으로 걸어줘야 했음 — 이것도 같은 종류의 "배포 환경(인텔/리눅스) 전제가 코드에 박혀있는" 문제라 다음에 손볼 후보.
+
+### 면접에서 말할 포인트
+> "로컬에서 라이브 테스트하다가 인프라 경로가 하드코딩돼 있어서 로컬 macOS에서는 원천적으로 실행이 안 되는 걸 발견했습니다. 환경변수로 값을 분기하는 대신, 코드가 그 경로를 실제로 쓸 수 있는지 확인해서 안 되면 자동으로 대체 경로를 쓰도록 만들어서, 사람이 배포 때마다 설정을 챙겨야 하는 부담 자체를 없앴습니다."
+
+---
+
+## 16. CSRF 보호 재활성화 (SPA 쿠키 방식)
+
+### 뭘 발견했나
+14번에서 세션 쿠키 기반 인증으로 전환하면서 `SecurityConfig`에 `.csrf(csrf -> csrf.disable())`가 그대로 남아 있었음. 세션 쿠키(JSESSIONID)로 로그인 상태를 유지하는 구조에서는 CSRF(다른 사이트가 로그인된 사용자의 브라우저를 통해 몰래 요청을 보내는 공격) 방어가 필수인데, 이게 꺼진 채로 방치되어 있었음.
+
+### 왜 문제인가
+쿠키 기반 인증의 특성상 브라우저는 요청이 어디서 왔든(우리 프론트든, 공격자가 만든 다른 사이트든) 자동으로 세션 쿠키를 같이 보낸다. CSRF 방어가 없으면, 로그인된 사용자가 공격자가 만든 페이지를 열기만 해도 그 페이지가 우리 서버에 상태 변경 요청(예: 비밀번호 변경, 파일 삭제)을 몰래 보낼 수 있고 서버는 이를 본인 요청으로 착각함.
+
+### 어떻게 고쳤나
+Spring Security 6의 기본 CSRF는 서버 렌더링 템플릿을 전제로 하고 있어서, 순수 REST API + SPA 조합에서는 그대로 켜면 두 가지 문제가 생김: (1) 아무도 `CsrfToken`을 읽지 않으면 쿠키 자체가 응답에 안 실림(지연 로딩), (2) 기본 요청 핸들러가 매 요청마다 토큰을 다르게 인코딩해서 프론트가 쿠키 값을 그대로 재사용하는 방식과 안 맞음.
+
+**1. SPA에 맞는 CSRF 저장소/핸들러로 교체**
+```java
+CookieCsrfTokenRepository csrfTokenRepository = CookieCsrfTokenRepository.withHttpOnlyFalse();
+// HttpOnly=false여야 프론트 JS(axios)가 쿠키 값을 읽어서 헤더에 실어 보낼 수 있음
+
+CsrfTokenRequestAttributeHandler csrfRequestHandler = new CsrfTokenRequestAttributeHandler();
+// 기본 핸들러(Xor 인코딩)는 SPA의 "쿠키 값을 그대로 헤더에 실어 보내는" 단순한 방식과 안 맞아서 교체
+
+http.csrf(csrf -> csrf
+        .csrfTokenRepository(csrfTokenRepository)
+        .csrfTokenRequestHandler(csrfRequestHandler));
+```
+
+**2. 매 요청마다 토큰을 강제로 "읽어서" 쿠키가 실제로 내려가게 하는 필터**
+```java
+public class CsrfCookieFilter extends OncePerRequestFilter {
+    protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain) {
+        CsrfToken csrfToken = (CsrfToken) request.getAttribute(CsrfToken.class.getName());
+        if (csrfToken != null) csrfToken.getToken(); // 이 호출 자체가 트리거
+        chain.doFilter(request, response);
+    }
+}
+// SecurityConfig에 등록: .addFilterAfter(new CsrfCookieFilter(), BasicAuthenticationFilter.class)
+```
+
+**3. 워밍업 엔드포인트 추가**
+로그인 자체가 CSRF 검사 대상(POST)인데, 앱을 처음 켠 시점엔 아직 토큰 쿠키가 없어서 첫 로그인 요청이 항상 막힘. 그래서 프론트가 앱 시작 시 한 번 호출해서 쿠키부터 받아두는 `GET /api/csrf`를 추가하고, `AuthInterceptor` 예외 목록에도 넣음(로그인 전에 호출되므로 인증 필요 없음).
+
+**4. 프론트: 쿠키를 읽어서 헤더로 보내도록 설정**
+```ts
+export const axiosInstance = axios.create({
+  baseURL: BASE_URL,
+  withCredentials: true,
+  withXSRFToken: true, // 로컬 개발은 프론트(5173)/백엔드(18080) 포트가 달라서 이 옵션 없이는 axios가 자동으로 쿠키를 안 읽음
+});
+```
+`App.tsx`에서 최초 마운트 시 `GET /api/csrf`를 한 번 호출해서 쿠키를 미리 받아둠.
+
+### 라이브 검증
+- `curl -X POST /api/login` (쿠키/토큰 없이) → `403 Forbidden` 확인. 동시에 `Set-Cookie: XSRF-TOKEN=...`이 응답에 실려 옴(다음 요청부터는 이 토큰을 쓰라는 뜻).
+- 실제 브라우저(프론트)로 로그인 → 정상 성공, 대시보드 정상 로드. 즉 방어는 켜졌지만 실제 사용자 플로우는 안 깨짐.
+
+### 알아둘 한계
+- 로컬 개발 환경(프론트 5173, 백엔드 18080)은 서로 다른 포트라 엄밀히는 cross-origin이라서 `withXSRFToken: true`가 필요했음. 운영 환경은 nginx가 같은 origin으로 프록시하는 구조라 이 옵션이 없어도 동작은 하지만, 로컬/운영 동작을 통일하기 위해 켜둠.
+- CSRF 쿠키 자체는 `HttpOnly=false`라 XSS에 취약한 페이지가 있다면 토큰을 탈취당할 수 있음(CSRF 방어와 XSS 방어는 별개 문제). XSS 자체를 막는 건 이 작업의 범위 밖.
+
+### 면접에서 말할 포인트
+> "세션 쿠키 기반 인증으로 바꾸면서 CSRF 방어가 꺼진 채로 남아있던 걸 발견해서 재활성화했습니다. Spring Security 6의 기본 CSRF 설정은 서버 렌더링을 전제로 해서 순수 REST API + SPA 구조에서는 토큰 쿠키 자체가 안 내려가는 문제가 있다는 걸 확인하고, SPA에 맞는 쿠키 저장소/요청 핸들러로 교체하고 워밍업 엔드포인트를 추가해서 해결했습니다. curl로 토큰 없는 요청이 403으로 막히는 것과 실제 프론트 로그인은 정상 동작하는 것 둘 다 라이브로 검증했습니다."
