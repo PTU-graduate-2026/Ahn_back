@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.safelink.backend.dto.ApiResponse;
+import com.safelink.backend.exception.FileAccessDeniedException;
 import com.safelink.backend.entity.SbomComponent;
 import com.safelink.backend.entity.SbomFile;
 import com.safelink.backend.entity.ScanResult;
@@ -13,6 +14,7 @@ import com.safelink.backend.Repository.SbomFileRepository;
 import com.safelink.backend.Repository.ScanResultRepository;
 import com.safelink.backend.entity.Member;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -66,6 +68,37 @@ public class SbomFileService {
     @Autowired
     private JavaMailSender mailSender;
 
+    // Grype 취약점 DB 캐시 경로. 기본값은 배포 서버(EC2)의 EBS 마운트 경로(/mnt/grype-cache).
+    // resolveGrypeCacheDir()에서 이 경로를 못 쓰는 환경이면 자동으로 홈 디렉토리 밑으로 대체함.
+    @Value("${app.grype.cache-dir}")
+    private String configuredGrypeCacheDir;
+
+    private volatile String resolvedGrypeCacheDir;
+
+    // /mnt/grype-cache를 만들고 쓸 수 있으면 그대로 쓰고, 아니면(로컬 macOS처럼 /mnt 자체가
+    // read-only인 경우) 홈 디렉토리 밑으로 자동 대체. 한 번 계산한 값은 재사용.
+    private String resolveGrypeCacheDir() {
+        if (resolvedGrypeCacheDir != null) {
+            return resolvedGrypeCacheDir;
+        }
+        synchronized (this) {
+            if (resolvedGrypeCacheDir != null) {
+                return resolvedGrypeCacheDir;
+            }
+            File configured = new File(configuredGrypeCacheDir);
+            boolean usable = (configured.exists() || configured.mkdirs()) && configured.canWrite();
+            if (usable) {
+                resolvedGrypeCacheDir = configuredGrypeCacheDir;
+            } else {
+                String fallback = System.getProperty("user.home") + "/.cache/grype";
+                new File(fallback).mkdirs();
+                System.out.println("[grype-cache] '" + configuredGrypeCacheDir + "' 사용 불가 -> '" + fallback + "'로 대체");
+                resolvedGrypeCacheDir = fallback;
+            }
+            return resolvedGrypeCacheDir;
+        }
+    }
+
     public ApiResponse uploadFile(MultipartFile file, Long membSeq) {
         try {
             // 1. 저장할 폴더 경로
@@ -105,7 +138,19 @@ public class SbomFileService {
         }
     }
 
-    public ApiResponse getScanResults(Long fileSeq) {
+    // fileSeq가 requesterMembSeq 소유인지 확인. 존재하지 않거나 남의 파일이면 예외.
+    // (없는 fileSeq와 남의 fileSeq를 같은 방식으로 다뤄서, 존재 여부로 다른 사람 파일 유무를 추측 못 하게 한다)
+    private SbomFile requireOwnedFile(Long fileSeq, Long requesterMembSeq) {
+        SbomFile file = sbomFileRepository.findById(fileSeq)
+                .orElseThrow(() -> new FileAccessDeniedException("파일 정보를 찾을 수 없습니다."));
+        if (!file.getMembSeq().equals(requesterMembSeq)) {
+            throw new FileAccessDeniedException("본인 소유의 파일만 조회할 수 있습니다.");
+        }
+        return file;
+    }
+
+    public ApiResponse getScanResults(Long fileSeq, Long requesterMembSeq) {
+        requireOwnedFile(fileSeq, requesterMembSeq);
         List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
 
         Map<String, Object> data = new HashMap<>();
@@ -116,9 +161,8 @@ public class SbomFileService {
         return new ApiResponse(true, "분석 결과 조회 성공", data);
     }
 
-    public ApiResponse getFileStatus(Long fileSeq) {
-        SbomFile file = sbomFileRepository.findById(fileSeq)
-                .orElseThrow(() -> new IllegalArgumentException("파일 정보를 찾을 수 없습니다."));
+    public ApiResponse getFileStatus(Long fileSeq, Long requesterMembSeq) {
+        SbomFile file = requireOwnedFile(fileSeq, requesterMembSeq);
 
         Map<String, Object> data = new HashMap<>();
         data.put("fileSeq", file.getFileSeq());
@@ -131,7 +175,8 @@ public class SbomFileService {
         return new ApiResponse(true, "파일 분석 상태 조회 성공", data);
     }
 
-    public ApiResponse getComponents(Long fileSeq) {
+    public ApiResponse getComponents(Long fileSeq, Long requesterMembSeq) {
+        requireOwnedFile(fileSeq, requesterMembSeq);
         List<SbomComponent> components = sbomComponentRepository.findByFileSeq(fileSeq);
 
         Map<String, Object> data = new HashMap<>();
@@ -226,8 +271,10 @@ public class SbomFileService {
 
 
     private List<SbomFile> findFilesForMember(Long membSeq) {
+        // membSeq는 컨트롤러에서 세션값만 넘어오도록 강제되어 있어 null이면 버그다.
+        // 과거엔 null일 때 전체 회원 파일을 반환하는 버그가 있었음 (모든 유저 데이터 노출) - 절대 되살리지 말 것.
         if (membSeq == null) {
-            return sbomFileRepository.findAllByOrderByUploadDtDesc();
+            return List.of();
         }
         return sbomFileRepository.findByMembSeqOrderByUploadDtDesc(membSeq);
     }
@@ -304,7 +351,8 @@ public class SbomFileService {
                 .filter(result -> severity.equalsIgnoreCase(result.getSeverity()))
                 .count();
     }
-    public ApiResponse getFixPlan(Long fileSeq) {
+    public ApiResponse getFixPlan(Long fileSeq, Long requesterMembSeq) {
+        requireOwnedFile(fileSeq, requesterMembSeq);
         List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
         List<Map<String, Object>> fixes = new ArrayList<>();
         Set<String> addedKeys = new HashSet<>();
@@ -356,7 +404,8 @@ public class SbomFileService {
     }
 
 
-    public ApiResponse getPolicyResult(Long fileSeq) {
+    public ApiResponse getPolicyResult(Long fileSeq, Long requesterMembSeq) {
+        requireOwnedFile(fileSeq, requesterMembSeq);
         List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
         List<SbomComponent> components = sbomComponentRepository.findByFileSeq(fileSeq);
         List<Map<String, Object>> violations = new ArrayList<>();
@@ -475,10 +524,9 @@ public class SbomFileService {
         return item;
     }
 
-    public Path createFixedZip(Long fileSeq) {
+    public Path createFixedZip(Long fileSeq, Long requesterMembSeq) {
         try {
-            SbomFile sbomFile = sbomFileRepository.findById(fileSeq)
-                    .orElseThrow(() -> new IllegalArgumentException("파일 정보를 찾을 수 없습니다."));
+            SbomFile sbomFile = requireOwnedFile(fileSeq, requesterMembSeq);
 
             String originalName = safeText(sbomFile.getFileNm()).toLowerCase();
             if (!originalName.endsWith(".zip")) {
@@ -503,6 +551,10 @@ public class SbomFileService {
             Path outputZip = Files.createTempFile("fixed-" + fileSeq + "-", ".zip");
             zipDirectory(extractDir, outputZip);
             return outputZip;
+        } catch (FileAccessDeniedException e) {
+            // 소유권 오류는 그대로 던져서 GlobalExceptionHandler가 403으로 응답하게 한다.
+            // (아래 catch (Exception e)에 잡히면 500으로 뭉개져서 구분이 안 됨)
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException("수정된 ZIP 생성 실패: " + e.getMessage(), e);
         }
@@ -602,7 +654,7 @@ public class SbomFileService {
         ProcessBuilder pb = new ProcessBuilder(
                 "/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json"
         );
-        pb.environment().put("GRYPE_DB_CACHE_DIR", "/mnt/grype-cache");
+        pb.environment().put("GRYPE_DB_CACHE_DIR", resolveGrypeCacheDir());
         pb.redirectErrorStream(true);
         Process process = pb.start();
         String output = readProcessOutput(process.getInputStream());
@@ -1137,7 +1189,7 @@ public class SbomFileService {
 
     private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, Set<String> existingIds) throws Exception {
         ProcessBuilder pb = new ProcessBuilder("/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json");
-        pb.environment().put("GRYPE_DB_CACHE_DIR", "/mnt/grype-cache");
+        pb.environment().put("GRYPE_DB_CACHE_DIR", resolveGrypeCacheDir());
         pb.redirectErrorStream(true);
         Process process = pb.start();
         String output = readProcessOutput(process.getInputStream());
