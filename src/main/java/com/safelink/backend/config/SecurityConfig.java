@@ -65,7 +65,9 @@ public class SecurityConfig {
         // 프론트 dev 서버(Vite, nginx 안 거치고 백엔드에 직접 요청)를 위한 것.
         // 프론트/백엔드가 별도 도메인으로 직접 통신하는 경우가 생기면 그 origin을 여기 추가할 것.
         configuration.setAllowedOrigins(java.util.Arrays.asList(
-                "http://localhost:5173"   // 프론트 로컬 개발 서버 (Vite 기본 포트, nginx 안 거치고 직접 호출)
+                "http://localhost:5173",   // 프론트 로컬 개발 서버 (Vite 기본 포트, nginx 안 거치고 직접 호출)
+                "https://zerocheck-sbom.store" // 운영 배포 origin. 같은 origin이라도 최신 브라우저는 POST 등에 Origin 헤더를 붙이는 경우가 있어서,
+                                                 // Spring의 CorsFilter가 이를 감지해 목록에 없으면 "Invalid CORS request"(403)로 막는다. 직접 겪고 추가함.
         ));
         configuration.setAllowedMethods(java.util.Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS"));
         configuration.setAllowedHeaders(java.util.Arrays.asList("*"));
