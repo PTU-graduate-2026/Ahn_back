@@ -4,6 +4,7 @@ import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import static org.springframework.security.config.Customizer.withDefaults;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
@@ -17,6 +18,10 @@ import org.springframework.security.web.csrf.CsrfTokenRequestAttributeHandler;
 @Configuration
 public class SecurityConfig {
 
+    // HTTPS 환경에서는 COOKIE_SECURE=true 로 설정 (application.properties의 세션 쿠키와 동일 스위치).
+    @Value("${COOKIE_SECURE:false}")
+    private boolean cookieSecure;
+
     @Bean
     public PasswordEncoder passwordEncoder() {
         return new BCryptPasswordEncoder();
@@ -26,6 +31,10 @@ public class SecurityConfig {
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         CookieCsrfTokenRepository csrfTokenRepository = CookieCsrfTokenRepository.withHttpOnlyFalse();
         // HttpOnly=false여야 프론트 JS(axios)가 쿠키 값을 읽어서 헤더에 실어 보낼 수 있다.
+        // XSRF-TOKEN 쿠키에도 SameSite=Lax, (HTTPS면) Secure 속성을 붙인다.
+        csrfTokenRepository.setCookieCustomizer(cookie -> cookie
+                .sameSite("Lax")
+                .secure(cookieSecure));
 
         CsrfTokenRequestAttributeHandler csrfRequestHandler = new CsrfTokenRequestAttributeHandler();
         // 기본 핸들러(XorCsrfTokenRequestAttributeHandler)는 토큰을 매번 다르게 인코딩해서

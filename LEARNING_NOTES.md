@@ -6,18 +6,24 @@
 
 ## 1. 프로젝트 개요
 
-**Safelink**: SBOM(Software Bill of Materials) 파일 분석 서비스
-- ZIP 파일 업로드 → Syft로 SBOM 추출 → Grype로 취약점 분석 → 결과 리포트 제공
+**Safelink (서비스명: ZCS, Zero Check SBOM)**: 오픈소스 라이브러리에 숨어있는 알려진 취약점(CVE) 때문에 생기는 소프트웨어 공급망 공격을, 배포 전에 자동으로 걸러주는 도구.
+
+**왜 필요한가**: 요즘 소프트웨어는 직접 짠 코드보다 가져다 쓴 오픈소스 패키지 비중이 훨씬 큼. 그 패키지 중 하나에 알려진 취약점이 있으면 그게 그대로 서비스의 구멍이 됨 — Log4Shell(2021), XZ Utils 백도어(2024) 같은 실제 사고들이 전부 이 경로(직접 짠 코드가 아니라 "가져다 쓴 라이브러리"가 원인). Snyk, GitHub Advanced Security 같은 도구가 있지만 기업/유료 위주라, 개인 개발자·소규모 팀이 쓸 수 있는 무료 도구를 목표로 함.
+
+**어떻게 동작하나**: 프로젝트 zip 업로드 → Syft로 SBOM(소프트웨어 자재명세서) 자동 추출 → Grype로 알려진 CVE와 대조 → 위험도별 분류(Critical/High/Medium/Low) + "배포 가능/차단" 정책 판정 → 자동 수정 zip 제안. 실무 SCA(Software Composition Analysis) 파이프라인을 개인 프로젝트 규모로 재현한 것.
+
+**덧붙이는 이야기**: 정작 이 "보안 도구" 자체에 인증 우회(로그인 없이 전체 API 접근)와 IDOR(남의 SBOM 분석 결과 조회 가능) 취약점이 있었고, 직접 발견해서 고침(14번 항목 참고) — 보안 도구를 만들다가 그 도구 자체의 보안 결함을 찾아 고친 경험.
+
 - 팀 프로젝트 (본인 담당: 백엔드 전반 + 인프라/배포)
 
 **기술 스택**
 - Backend: Java 17 + Spring Boot 3.4.2
 - DB: MariaDB (AWS RDS)
 - ORM: Spring Data JPA
-- 보안: Spring Security
+- 보안: Spring Security (세션 기반 인증, CSRF, IDOR 방지)
 - 문서화: Swagger (SpringDoc OpenAPI)
-- 배포: Docker + AWS EC2
-- CI/CD: GitHub Actions + Jenkins
+- 배포: AWS EC2 — jar를 systemd 서비스로 직접 실행(`docker-compose.yml`은 로컬 개발용이고 운영 배포엔 안 쓰임, 17-2번 항목 참고)
+- CI/CD: GitHub Actions (`dev` 브랜치에 머지되면 EC2로 자동 배포)
 - 이메일: Spring Mail (Gmail SMTP)
 
 ---

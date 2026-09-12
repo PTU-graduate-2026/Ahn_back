@@ -1,9 +1,10 @@
 package com.safelink.backend.controller;
 
 import com.safelink.backend.dto.ApiResponse;
-import com.safelink.backend.entity.Member;
+import com.safelink.backend.dto.SignupRequest;
 import com.safelink.backend.service.MemberService;
 import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
 import java.util.Map;
@@ -16,8 +17,8 @@ public class LoginController {
     private MemberService memberService;
 
     @PostMapping("/signup")
-    public ApiResponse signup(@RequestBody Member member) {
-        return memberService.signUp(member);
+    public ApiResponse signup(@RequestBody SignupRequest request) {
+        return memberService.signUp(request);
     }
 
     @PostMapping("/login")
@@ -46,8 +47,18 @@ public class LoginController {
         }
         Map<String, Object> data = (Map<String, Object>) result.getData();
         Object membSeq = data.get("membSeq");
-        if (membSeq != null) {
-            request.getSession(true).setAttribute("membSeq", ((Number) membSeq).longValue());
+        if (membSeq == null) {
+            return;
         }
+        // 세션 고정(Session Fixation) 방지: 인증은 Spring Security 흐름이 아니라 이 컨트롤러가
+        // 직접 처리하므로 세션 ID가 자동으로 교체되지 않는다. 공격자가 미리 심어둔 세션 쿠키를
+        // 피해자가 그대로 들고 로그인하면 그 세션이 인증되어 버린다.
+        // 따라서 로그인 성공 시점에 기존 세션을 폐기하고 새 세션을 발급한다.
+        HttpSession oldSession = request.getSession(false);
+        if (oldSession != null) {
+            oldSession.invalidate();
+        }
+        HttpSession newSession = request.getSession(true);
+        newSession.setAttribute("membSeq", ((Number) membSeq).longValue());
     }
 }
