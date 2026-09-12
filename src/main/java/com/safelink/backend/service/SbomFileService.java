@@ -13,6 +13,7 @@ import com.safelink.backend.Repository.SbomComponentRepository;
 import com.safelink.backend.Repository.SbomFileRepository;
 import com.safelink.backend.Repository.ScanResultRepository;
 import com.safelink.backend.entity.Member;
+import com.safelink.backend.service.fix.DependencyFixPatcher;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.SimpleMailMessage;
@@ -20,21 +21,12 @@ import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
-import org.w3c.dom.Document;
-import org.w3c.dom.Element;
-import org.w3c.dom.NodeList;
 import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
-import javax.xml.XMLConstants;
-import javax.xml.parsers.DocumentBuilderFactory;
-import javax.xml.transform.OutputKeys;
-import javax.xml.transform.TransformerFactory;
-import javax.xml.transform.dom.DOMSource;
-import javax.xml.transform.stream.StreamResult;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -42,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.zip.ZipEntry;
@@ -67,6 +60,10 @@ public class SbomFileService {
 
     @Autowired
     private JavaMailSender mailSender;
+
+    // ZIP 다운로드/GitHub PR 생성 양쪽이 공유하는 "파일 내용 패치" 로직.
+    @Autowired
+    private DependencyFixPatcher dependencyFixPatcher;
 
     // Grype 취약점 DB 캐시 경로. 기본값은 배포 서버(EC2)의 EBS 마운트 경로(/mnt/grype-cache).
     // resolveGrypeCacheDir()에서 이 경로를 못 쓰는 환경이면 자동으로 홈 디렉토리 밑으로 대체함.
@@ -99,22 +96,51 @@ public class SbomFileService {
         }
     }
 
+    // 분석기(Syft/Grype)가 실제로 다룰 수 있는 확장자만 허용한다.
+    private static final Set<String> ALLOWED_UPLOAD_EXTENSIONS =
+            Set.of("zip", "json", "xml", "spdx", "cdx", "yaml", "yml");
+
+    // ZIP 압축 해제 시 통째로 건너뛰는 폴더명(빌드 산출물 / 의존성 캐시 / VCS 메타).
+    // 사용자가 zip 만들 때 직접 제외하지 않아도 되도록 서버가 알아서 걸러낸다.
+    // 경로의 어느 세그먼트든 이 이름과 일치하면 그 하위 전체를 스킵한다(예: android/build, a/b/node_modules).
+    private static final Set<String> EXCLUDED_DIR_NAMES = Set.of(
+            "node_modules", ".venv", "venv", ".next", "build", "dist",
+            ".gradle", "target", ".git", "__pycache__"
+    );
+
     public ApiResponse uploadFile(MultipartFile file, Long membSeq) {
         try {
-            // 1. 저장할 폴더 경로
-            String uploadDir = "/tmp/sbom-uploads/";
-            File dir = new File(uploadDir);
-            if (!dir.exists()) dir.mkdirs();
+            // 1. 저장할 폴더 경로 (절대 경로로 고정)
+            Path uploadDir = Path.of("/tmp/sbom-uploads").toAbsolutePath().normalize();
+            Files.createDirectories(uploadDir);
 
-            // 2. 파일 이름 중복 방지 (UUID 사용)
-            String originalName = file.getOriginalFilename();
-            String savedName = UUID.randomUUID() + "_" + originalName;
-            String filePath = uploadDir + savedName;
+            // 2. 원본 파일명에서 경로 요소를 완전히 제거한다.
+            //    getOriginalFilename()은 클라이언트가 보낸 값이고, 서블릿 컨테이너가 "../" 를
+            //    걸러주지 않는다. 예전엔 이 값을 그대로 경로에 이어 붙여서
+            //    filename="../../../home/ubuntu/.ssh/authorized_keys" 같은 입력으로
+            //    업로드 폴더 밖에 임의 파일을 쓰는 게 가능했다.
+            String originalName = sanitizeFilename(file.getOriginalFilename());
 
-            // 3. 파일 저장
-            file.transferTo(new File(filePath));
+            // 3. 확장자 화이트리스트 검사
+            String ext = extensionOf(originalName);
+            if (!ALLOWED_UPLOAD_EXTENSIONS.contains(ext)) {
+                return new ApiResponse(false, "지원하지 않는 파일 형식입니다: " + originalName);
+            }
 
-            // 4. DB에 파일 정보 저장
+            // 4. 디스크에 저장할 이름은 전적으로 서버가 정한다 (UUID + 검증된 확장자).
+            //    사용자 파일명은 DB 표시용(fileNm)으로만 쓰고 파일 시스템 경로에는 섞지 않는다.
+            String savedName = UUID.randomUUID() + "." + ext;
+            Path target = uploadDir.resolve(savedName).normalize();
+            if (!target.startsWith(uploadDir)) {
+                // savedName은 서버 생성값이라 여기 걸릴 일은 없지만, 방어적으로 재확인
+                return new ApiResponse(false, "잘못된 파일 경로입니다.");
+            }
+
+            // 5. 파일 저장
+            file.transferTo(target.toFile());
+            String filePath = target.toString();
+
+            // 6. DB에 파일 정보 저장
             SbomFile sbomFile = new SbomFile();
             sbomFile.setMembSeq(membSeq);
             sbomFile.setFileNm(originalName);
@@ -134,13 +160,41 @@ public class SbomFileService {
             return new ApiResponse(true, "파일 업로드 성공! 분석은 백그라운드에서 진행 중입니다.", data);
 
         } catch (Exception e) {
-            return new ApiResponse(false, "파일 업로드 또는 분석 실패: " + e.getMessage());
+            // 내부 예외 원문은 클라이언트에 노출하지 않는다. 원인은 서버 로그로만.
+            System.err.println("[UPLOAD FAILED] " + e.getMessage());
+            return new ApiResponse(false, "파일 업로드에 실패했습니다.");
         }
+    }
+
+    // 클라이언트가 보낸 파일명에서 디렉터리 요소/제어문자/상위경로 표기를 모두 제거하고
+    // 순수 파일명만 남긴다. (경로 조작 방지)
+    private String sanitizeFilename(String rawName) {
+        if (rawName == null || rawName.isBlank()) {
+            return "upload";
+        }
+        // 윈도우/유닉스 경로 구분자 모두 처리 후 마지막 세그먼트만 취함
+        String name = rawName.replace('\\', '/');
+        name = name.substring(name.lastIndexOf('/') + 1);
+        // 개행/탭/제어문자 제거, 남아있는 ".." 표기 제거
+        name = name.replaceAll("[\\r\\n\\t]", "").replaceAll("\\p{Cntrl}", "");
+        name = name.replace("..", "");
+        name = name.trim();
+        return name.isBlank() ? "upload" : name;
+    }
+
+    private String extensionOf(String filename) {
+        int dot = filename.lastIndexOf('.');
+        if (dot < 0 || dot == filename.length() - 1) {
+            return "";
+        }
+        return filename.substring(dot + 1).toLowerCase();
     }
 
     // fileSeq가 requesterMembSeq 소유인지 확인. 존재하지 않거나 남의 파일이면 예외.
     // (없는 fileSeq와 남의 fileSeq를 같은 방식으로 다뤄서, 존재 여부로 다른 사람 파일 유무를 추측 못 하게 한다)
-    private SbomFile requireOwnedFile(Long fileSeq, Long requesterMembSeq) {
+    // GithubPrService도 동일한 소유권 검사를 그대로 재사용하도록 public으로 둔다
+    // (같은 보안 로직을 두 곳에 따로 구현하면 나중에 한쪽만 고쳐져서 어긋나는 게 더 위험하다).
+    public SbomFile requireOwnedFile(Long fileSeq, Long requesterMembSeq) {
         SbomFile file = sbomFileRepository.findById(fileSeq)
                 .orElseThrow(() -> new FileAccessDeniedException("파일 정보를 찾을 수 없습니다."));
         if (!file.getMembSeq().equals(requesterMembSeq)) {
@@ -560,6 +614,57 @@ public class SbomFileService {
         }
     }
 
+    // GitHub PR 생성 흐름에서 "어떤 파일을 고쳐야 하는지" 판단할 때 재사용한다.
+    // 원본 업로드가 ZIP이면 실제 프로젝트 구조를 훑어서(createFixedZip과 동일한 방식) 상대경로를 찾고,
+    // ZIP이 아니면(SBOM 파일을 직접 업로드한 경우) 프로젝트 구조를 알 수 없으므로 저장소 루트의
+    // 표준 위치를 기본값으로 사용한다.
+    private static final List<String> DEFAULT_ROOT_FIX_TARGET_PATHS =
+            List.of("package.json", "package-lock.json", "pom.xml");
+
+    public List<String> listAutoFixTargetRelativePaths(Long fileSeq, Long requesterMembSeq) {
+        SbomFile sbomFile = requireOwnedFile(fileSeq, requesterMembSeq);
+        String originalName = safeText(sbomFile.getFileNm()).toLowerCase();
+        if (!originalName.endsWith(".zip")) {
+            return DEFAULT_ROOT_FIX_TARGET_PATHS;
+        }
+
+        Path extractDir = null;
+        try {
+            extractDir = Files.createTempDirectory("sbom-fix-scan-");
+            unzipSafely(Path.of(sbomFile.getFilePath()), extractDir);
+
+            Path targetDir = extractDir;
+            try (var stream = Files.walk(extractDir)) {
+                return stream
+                        .filter(Files::isRegularFile)
+                        .filter(path -> {
+                            String name = path.getFileName().toString();
+                            return "package.json".equals(name)
+                                    || "package-lock.json".equals(name)
+                                    || "pom.xml".equals(name);
+                        })
+                        .map(path -> targetDir.relativize(path).toString().replace('\\', '/'))
+                        .sorted()
+                        .toList();
+            }
+        } catch (IOException e) {
+            throw new RuntimeException("업로드된 프로젝트 구조를 읽지 못했습니다: " + e.getMessage(), e);
+        } finally {
+            deleteDirectoryQuietly(extractDir);
+        }
+    }
+
+    private void deleteDirectoryQuietly(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (var stream = Files.walk(dir)) {
+            stream.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+        } catch (IOException e) {
+            System.err.println("[cleanup] 임시 디렉터리 삭제 실패: " + dir + " - " + e.getMessage());
+        }
+    }
+
     private void analyzeFileInBackground(String filePath, String originalName, Long fileSeq) {
         try {
             analyzeFile(filePath, originalName, fileSeq);
@@ -611,9 +716,17 @@ public class SbomFileService {
     }
 
     private void unzipSafely(Path zipPath, Path targetDir) throws IOException {
+        int skipped = 0;
         try (ZipInputStream zis = new ZipInputStream(Files.newInputStream(zipPath))) {
             ZipEntry entry;
             while ((entry = zis.getNextEntry()) != null) {
+                // 빌드 산출물 / 의존성 폴더( node_modules, target, .git 등 )는 통째로 스킵
+                if (isInExcludedDir(entry.getName())) {
+                    skipped++;
+                    zis.closeEntry();
+                    continue;
+                }
+
                 Path resolvedPath = targetDir.resolve(entry.getName()).normalize();
 
                 if (!resolvedPath.startsWith(targetDir)) {
@@ -630,6 +743,22 @@ public class SbomFileService {
                 zis.closeEntry();
             }
         }
+        if (skipped > 0) {
+            System.out.println("[unzip] 빌드/의존성 폴더 엔트리 " + skipped + "개 스킵: " + EXCLUDED_DIR_NAMES);
+        }
+    }
+
+    // ZIP 엔트리 경로의 세그먼트 중 하나라도 EXCLUDED_DIR_NAMES에 해당하면 true.
+    private boolean isInExcludedDir(String entryName) {
+        if (entryName == null || entryName.isBlank()) {
+            return false;
+        }
+        for (String segment : entryName.replace('\\', '/').split("/")) {
+            if (EXCLUDED_DIR_NAMES.contains(segment)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void runSyft(Path sourceDir, Path outputSbomPath) throws IOException, InterruptedException {
@@ -802,7 +931,8 @@ public class SbomFileService {
         return "";
     }
 
-    private Map<String, String> getBestFixVersions(Long fileSeq, Set<String> supportedTypes) {
+    // GithubPrService가 GitHub PR용 fix 버전 계산에도 그대로 재사용한다 (ZIP 다운로드와 동일한 계산).
+    public Map<String, String> getBestFixVersions(Long fileSeq, Set<String> supportedTypes) {
         List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
         Map<String, String> versions = new HashMap<>();
 
@@ -849,65 +979,27 @@ public class SbomFileService {
         return changedFiles;
     }
 
+    // pom.xml 패치 로직은 DependencyFixPatcher가 문자열 단위로 담당한다(GitHub PR 흐름과 공유).
+    // 여기서는 파일을 읽어 넘기고, 결과가 있으면 다시 파일로 쓰는 I/O만 맡는다.
     private boolean updatePomFile(Path pomFile, Map<String, String> javaFixVersions) throws Exception {
-        DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
-        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-        factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-        factory.setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "");
-        factory.setNamespaceAware(false);
-
-        Document document = factory.newDocumentBuilder().parse(pomFile.toFile());
-        NodeList dependencies = document.getElementsByTagName("dependency");
-        boolean changed = false;
-
-        for (int i = 0; i < dependencies.getLength(); i++) {
-            if (!(dependencies.item(i) instanceof Element dependency)) {
-                continue;
+        String xmlContent = Files.readString(pomFile);
+        Optional<String> patched = dependencyFixPatcher.patchPomXml(xmlContent, javaFixVersions);
+        patched.ifPresent(newXml -> {
+            try {
+                Files.writeString(pomFile, newXml);
+            } catch (IOException e) {
+                throw new RuntimeException("pom.xml 쓰기 실패: " + e.getMessage(), e);
             }
-
-            String artifactId = getChildText(dependency, "artifactId");
-            String fixedVersion = javaFixVersions.get(artifactId);
-            if (fixedVersion == null || fixedVersion.isBlank()) {
-                continue;
-            }
-
-            NodeList versions = dependency.getElementsByTagName("version");
-            if (versions.getLength() == 0) {
-                Element versionElement = document.createElement("version");
-                versionElement.setTextContent(fixedVersion);
-                dependency.appendChild(versionElement);
-            } else {
-                versions.item(0).setTextContent(fixedVersion);
-            }
-            changed = true;
-        }
-
-        if (changed) {
-            TransformerFactory transformerFactory = TransformerFactory.newInstance();
-            transformerFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "");
-            transformerFactory.setAttribute(XMLConstants.ACCESS_EXTERNAL_STYLESHEET, "");
-            var transformer = transformerFactory.newTransformer();
-            transformer.setOutputProperty(OutputKeys.INDENT, "yes");
-            transformer.transform(new DOMSource(document), new StreamResult(pomFile.toFile()));
-        }
-
-        return changed;
-    }
-
-    private String getChildText(Element parent, String tagName) {
-        NodeList children = parent.getElementsByTagName(tagName);
-        if (children.getLength() == 0) {
-            return "";
-        }
-        return children.item(0).getTextContent();
+        });
+        return patched.isPresent();
     }
 
     private int applyNpmFixes(Path sourceDir, Map<String, String> npmFixVersions) throws IOException {
         if (npmFixVersions.isEmpty()) {
             return 0;
         }
+
+        ObjectMapper mapper = new ObjectMapper();
 
         List<Path> npmFiles;
         try (var stream = Files.walk(sourceDir)) {
@@ -920,8 +1012,39 @@ public class SbomFileService {
                     .toList();
         }
 
+        // 얕은 순으로 정렬한 package.json 목록 (overrides는 가장 얕은 = 프로젝트 루트에만 넣는다)
+        List<Path> packageJsonFiles = npmFiles.stream()
+                .filter(p -> "package.json".equals(p.getFileName().toString()))
+                .sorted(Comparator.comparingInt(Path::getNameCount))
+                .toList();
+
+        // 1) 모든 package.json에서 "직접 선언된" 의존성 이름을 수집
+        Set<String> directDepNames = new HashSet<>();
+        for (Path pj : packageJsonFiles) {
+            JsonNode root = mapper.readTree(pj.toFile());
+            if (root instanceof ObjectNode obj) {
+                directDepNames.addAll(dependencyFixPatcher.collectDeclaredDependencyNames(obj));
+            }
+        }
+
+        // 2) fix 대상을 "직접 의존성"과 "전이(숨은) 의존성"으로 분리
+        Map<String, String> directFixes = new LinkedHashMap<>();
+        Map<String, String> overrideFixes = new LinkedHashMap<>();
+        for (Map.Entry<String, String> entry : npmFixVersions.entrySet()) {
+            if (directDepNames.contains(entry.getKey())) {
+                directFixes.put(entry.getKey(), entry.getValue());
+            } else {
+                overrideFixes.put(entry.getKey(), entry.getValue());
+            }
+        }
+
+        Path overridesTarget = packageJsonFiles.isEmpty() ? null : packageJsonFiles.get(0);
+        if (!overrideFixes.isEmpty()) {
+            System.out.println("[fix] 전이 의존성은 overrides로 강제 고정: " + overrideFixes
+                    + (overridesTarget != null ? " (" + overridesTarget.getFileName() + ")" : " (대상 package.json 없음 → 스킵)"));
+        }
+
         int changedFiles = 0;
-        ObjectMapper mapper = new ObjectMapper();
         for (Path npmFile : npmFiles) {
             JsonNode root = mapper.readTree(npmFile.toFile());
             if (!(root instanceof ObjectNode objectRoot)) {
@@ -930,9 +1053,14 @@ public class SbomFileService {
 
             boolean changed;
             if ("package-lock.json".equals(npmFile.getFileName().toString())) {
-                changed = updatePackageLock(objectRoot, npmFixVersions);
+                // 전이 의존성은 lockfile을 손대지 않는다(resolved/integrity가 깨짐).
+                // overrides 반영은 사용자가 `npm install` 로 lockfile을 재생성하면 된다.
+                changed = dependencyFixPatcher.updatePackageLockDirect(objectRoot, directFixes);
             } else {
-                changed = updatePackageJson(objectRoot, npmFixVersions);
+                changed = dependencyFixPatcher.updateDeclaredDependencyVersions(objectRoot, directFixes);
+                if (npmFile.equals(overridesTarget)) {
+                    changed = dependencyFixPatcher.addOverrides(objectRoot, overrideFixes) || changed;
+                }
             }
 
             if (changed) {
@@ -942,69 +1070,6 @@ public class SbomFileService {
         }
 
         return changedFiles;
-    }
-
-    private boolean updatePackageJson(ObjectNode root, Map<String, String> npmFixVersions) {
-        boolean changed = false;
-        changed = updateDependencyBlock(root, "dependencies", npmFixVersions) || changed;
-        changed = updateDependencyBlock(root, "devDependencies", npmFixVersions) || changed;
-        changed = updateDependencyBlock(root, "peerDependencies", npmFixVersions) || changed;
-        changed = updateDependencyBlock(root, "optionalDependencies", npmFixVersions) || changed;
-        return changed;
-    }
-
-    private boolean updateDependencyBlock(
-            ObjectNode root,
-            String fieldName,
-            Map<String, String> npmFixVersions
-    ) {
-        JsonNode block = root.path(fieldName);
-        if (!(block instanceof ObjectNode dependencyBlock)) {
-            return false;
-        }
-
-        boolean changed = false;
-        for (Map.Entry<String, String> entry : npmFixVersions.entrySet()) {
-            if (dependencyBlock.has(entry.getKey())) {
-                dependencyBlock.put(entry.getKey(), entry.getValue());
-                changed = true;
-            }
-        }
-
-        return changed;
-    }
-
-    private boolean updatePackageLock(ObjectNode root, Map<String, String> npmFixVersions) {
-        boolean changed = false;
-
-        JsonNode rootPackage = root.path("packages").path("");
-        if (rootPackage instanceof ObjectNode rootPackageObject) {
-            changed = updatePackageJson(rootPackageObject, npmFixVersions) || changed;
-        }
-
-        JsonNode packages = root.path("packages");
-        if (packages instanceof ObjectNode packagesObject) {
-            for (Map.Entry<String, String> entry : npmFixVersions.entrySet()) {
-                JsonNode packageNode = packagesObject.path("node_modules/" + entry.getKey());
-                if (packageNode instanceof ObjectNode packageObject) {
-                    packageObject.put("version", entry.getValue());
-                    changed = true;
-                }
-            }
-        }
-
-        JsonNode dependencies = root.path("dependencies");
-        if (dependencies instanceof ObjectNode dependenciesObject) {
-            for (Map.Entry<String, String> entry : npmFixVersions.entrySet()) {
-                JsonNode dependencyNode = dependenciesObject.path(entry.getKey());
-                if (dependencyNode instanceof ObjectNode dependencyObject) {
-                    dependencyObject.put("version", entry.getValue());
-                    changed = true;
-                }
-            }
-        }
-
-        return changed;
     }
 
     private void zipDirectory(Path sourceDir, Path outputZip) throws IOException {
@@ -1097,7 +1162,9 @@ public class SbomFileService {
         }
 
         if ("npm".equals(pkgType)) {
-            return "package.json에서 " + pkgName + " 버전을 " + fixedVer + " 이상으로 올리세요.";
+            return "package.json의 dependencies에 " + pkgName + "이 있으면 " + fixedVer
+                    + " 이상으로 올리고, 직접 의존성이 아니면(전이 의존성) overrides에 \""
+                    + pkgName + "\": \"" + fixedVer + "\" 를 추가한 뒤 npm install 하세요.";
         }
         if ("java".equals(pkgType) || "java-archive".equals(pkgType)) {
             return "pom.xml 또는 build.gradle에서 " + pkgName + " 버전을 " + fixedVer + " 이상으로 올리세요.";
