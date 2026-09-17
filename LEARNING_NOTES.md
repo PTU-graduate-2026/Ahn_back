@@ -331,6 +331,11 @@ spring:
 | Google 로그인 500 | 신규 회원 생성 시 `MEMB_EMAIL` 컬럼 미설정 | `setMembEmail(email)` 호출 추가 |
 | `fileSeq`만 알면 남의 SBOM 분석 결과 조회 가능 (IDOR) | 소유권 검증 없이 `fileSeq`만으로 조회 | 세션 기반 인증 + `requireOwnedFile`로 소유권 검증 ([14번](#14-세션-기반-인증--idor-파일-소유권-검증-도입)) |
 | `membSeq` 파라미터 생략 시 전체 회원 데이터 반환 | `findFilesForMember`가 null이면 전체 조회하도록 되어 있었음 | null 분기 제거, 세션값만 사용 |
+| GitHub PAT가 채팅/세션 로그에 반복 노출 | 토큰을 텍스트로 직접 다루다 실수로 노출, 실제 EC2 배포에 쓰이던 토큰을 "테스트용 1주일짜리"로 착각 | `~/.git-credentials`에서 실제 사용 중인 값을 재확인 후 신규 토큰으로 교체, 노출된 값 전부 GitHub에서 폐기 |
+| `systemctl cat`으로 DB/메일 비밀번호가 평문 노출 | systemd 서비스 파일에 `Environment=`로 실제 값을 직접 기입해둠 | 비밀번호 교체 + `EnvironmentFile`(`/etc/safelink/safelink.env`, `chmod 600`)로 분리 |
+| 최신 병합 코드 배포 시 `Ambiguous mapping` 예외로 부팅 실패 | git으로 추적되지 않는 예전 프로토타입 파일(`GoogleAuthController`/`GoogleAuthService`)이 서버에만 남아있다가, 정식 병합된 `LoginController.googleLogin`과 같은 경로(`POST /api/auth/google`)에서 충돌 | `git status --porcelain`으로 미추적 파일 확인 후 삭제, 정식 구현만 남기고 재빌드 |
+| Grype DB가 8주간 안 갱신돼 전체 스캔이 계속 FAILED | grype-cache 전용 EBS 볼륨이 2GiB뿐이라 DB 갱신(다운로드+hydrate)에 필요한 여유 공간을 확보 못해, 매일 새벽 돌던 자동 갱신 cron이 조용히 실패하고 있었음 | 볼륨을 8GiB로 확장 후 `resize2fs`로 파일시스템 확장, 수동 갱신 성공 확인 후 기존 cron이 정상 작동함을 확인 |
+| SBOM zip 업로드가 일정 용량(약 1MB)부터 실패 | multipart 업로드 제한을 코드/설정에 명시하지 않아 Spring Boot 기본값(1MB)이 그대로 적용됨 | `SPRING_SERVLET_MULTIPART_MAX_FILE_SIZE`/`MAX_REQUEST_SIZE` 환경변수로 50MB로 상향 (재배포 없이 즉시 반영) |
 
 ---
 
@@ -634,3 +639,102 @@ setReady(true); // 이후에야 <Router />를 그림
 
 ### 면접에서 말할 포인트
 > "클라이언트에 저장한 로그인 표시와 서버 세션이 어긋날 수 있다는 걸 배포 후 라이브로 겪었습니다. 앱 시작 시 가벼운 세션 확인 엔드포인트를 한 번 호출해서 실제 상태와 화면 표시를 일치시키도록 고쳤습니다. 보안 자체는 이미 서버가 지키고 있었지만, 사용자가 헷갈리지 않도록 화면 상태도 진실과 맞추는 게 중요하다는 걸 배웠습니다."
+
+---
+
+## 19. 운영 사고 대응 — 토큰/비밀번호 노출, 미커밋 파일 충돌, 인프라 자동화 복구
+
+같은 날 밤 EC2를 직접 붙잡고 진행한 사고 대응 세션. 하나의 큰 사고가 아니라, 서로 다른 원인의 문제 다섯 개가 연달아 튀어나온 케이스라 각각 따로 기록.
+
+### 19-1. GitHub PAT(배포용 토큰) 반복 노출
+
+**뭘 발견했나**: 작업 중 GitHub Personal Access Token이 터미널 로그/채팅에 여러 번 그대로 찍힘. 처음엔 "1주일짜리 테스트용 토큰"이라고 생각하고 넘어갔는데, 실제로 EC2 배포에 쓰이는 진짜 운영 토큰이었다는 걸 뒤늦게 확인함. 심지어 서버에 직접 SSH로 들어가서 `git remote -v`, `~/.git-credentials`를 확인해보니, 처음에 알고 있던 토큰 값과 **실제로 `git fetch`에 쓰이고 있던 토큰 값이 서로 달랐음** — 어느 시점엔가 이미 한 번 교체된 적이 있었는데 그 사실 자체를 잊고 있었던 것.
+
+**왜 문제인가**: 노출된 시점부터 그 토큰으로 저장소에 push/PR/브랜치 삭제 등 뭐든 할 수 있는 상태가 됨. "테스트용이라 괜찮다"는 판단이 틀렸을 경우(이번 경우처럼) 대응이 늦어짐.
+
+**어떻게 고쳤나**:
+1. 노출 의심 즉시, 실제 서버가 쓰는 값이 뭔지부터 확인 (`~/.git-credentials`, `git remote -v` — 두 곳 다 확인해야 함, `.git/config`에는 토큰이 안 박혀있고 credential store에만 있는 구조였음)
+2. 새 토큰 발급 → `~/.git-credentials` 교체 → `git fetch`로 인증 정상 작동 확인
+3. GitHub 설정 페이지에서 **노출된 적 있는 토큰 전부**(구버전 + 이번에 새로 찾은 것) Revoke — 이름만 보고 "이건 옛날 테스트용"이라고 넘겨짚지 않고, 화면에 뜨는 모든 활성 토큰을 다 검토함
+
+**알아둘 한계**: 토큰 값을 사람이 기억/추적하는 구조라 이런 혼선이 생김. 다음엔 토큰을 다룰 때 어떤 값이 "지금 실제로 쓰이는 값"인지 서버에서 직접 확인하는 걸 첫 단계로 습관화할 것.
+
+**면접에서 말할 포인트**: "노출된 크리덴셜을 다룰 때는 '이게 어떤 용도였는지'에 대한 기억보다 '지금 실제로 어디에 쓰이고 있는지'를 서버에서 직접 재확인하는 게 우선이라는 걸 배웠습니다. 실제로 이번에 그렇게 확인해서, 폐기 대상이라고 생각했던 토큰과 실제 운영 중인 토큰이 다르다는 걸 발견했습니다."
+
+### 19-2. DB/메일 비밀번호 평문 노출 → EnvironmentFile 분리
+
+**뭘 발견했나**: systemd 서비스 상태(`systemctl cat safelink.service`)를 확인하는 과정에서, 서비스 파일에 `Environment="DB_PASSWORD=..."`, `Environment="MAIL_PASSWORD=..."`가 실제 값 그대로 박혀있는 걸 발견. 이 명령어를 실행하는 순간 값이 그대로 화면(및 로그)에 노출됨.
+
+**왜 문제인가**: `systemctl cat`은 서비스 디버깅할 때 누구나 무심코 치는 명령어인데, 이게 곧 비밀번호 유출 경로가 됨. 서버에 접근 권한이 있는 사람(팀원, 협업 도구 등) 누구나 이 값을 볼 수 있는 구조.
+
+**어떻게 고쳤나**: DB 비밀번호(MariaDB `SET PASSWORD`)와 메일 앱 비밀번호(Google 계정 앱 비밀번호 재발급) 둘 다 교체한 뒤, systemd 서비스 파일의 `Environment=` 항목들을 전부 제거하고 별도 파일로 분리함.
+
+```
+# /etc/safelink/safelink.env (chmod 600, ubuntu 소유)
+DB_USERNAME=Ahnjungyeon
+DB_PASSWORD=새비밀번호
+SPRING_DATASOURCE_URL=jdbc:mariadb://localhost:3306/safelinkdb?...
+MAIL_USERNAME=h625062@gmail.com
+MAIL_PASSWORD=새앱비밀번호
+```
+
+```
+# /etc/systemd/system/safelink.service
+[Service]
+EnvironmentFile=/etc/safelink/safelink.env
+```
+
+`systemctl daemon-reload` + `systemctl restart` 후 `systemctl cat`으로 재확인하면, 이제 실제 값 대신 `EnvironmentFile=/etc/safelink/safelink.env` 경로만 보임 — 값 자체는 `chmod 600`으로 파일 권한이 있는 사용자만 열람 가능.
+
+**알아둘 한계**: 이것도 근본적으로는 "파일에 평문으로 저장"이라는 점은 동일함(root/ubuntu 계정 탈취 시 여전히 노출). AWS Secrets Manager/Parameter Store 같은 진짜 시크릿 관리 서비스로 옮기는 게 다음 단계지만, 이번엔 "명령어 한 번으로 값이 화면에 찍히는" 가장 급한 구멍만 우선 막음.
+
+**면접에서 말할 포인트**: "systemd 서비스 파일에 시크릿을 인라인으로 넣으면 디버깅 명령어 하나(`systemctl cat`)로 노출될 수 있다는 걸 확인하고, `EnvironmentFile`로 분리해서 최소한 일상적인 조회 명령어로는 값이 안 보이게 만들었습니다. 완전한 시크릿 관리(Vault, Secrets Manager)까지는 아니지만, 노출 표면을 줄이는 작업이었습니다."
+
+### 19-3. 미커밋 파일이 배포 후 부팅 실패를 일으킴
+
+**뭘 발견했나**: DB/메일 비밀번호 교체 김에 최신 병합 코드(구글 로그인 관련 보안 패치 포함)를 정식 배포하려고 재빌드했더니, `Ambiguous mapping. Cannot map 'loginController' method... to {POST [/api/auth/google]}: There is already 'googleAuthController' bean method ... mapped.`로 부팅이 실패함. 로컬 저장소(안전한 git 히스토리) 어디를 찾아봐도 `GoogleAuthController`라는 클래스 자체가 없어서 한참 헷갈렸는데, 서버에 직접 SSH로 들어가 `git status --porcelain`을 찍어보니 `??`(추적 안 됨) 상태로 `GoogleAuthController.java`/`GoogleAuthService.java`가 그대로 남아있었음.
+
+**왜 문제인가**: 누군가 예전에 서버에서 직접(git 커밋 없이) 만들어본 프로토타입 파일이, 이후 정식으로 같은 기능이 `LoginController.googleLogin`으로 병합되면서 같은 URL 경로에서 충돌한 것. `git reset --hard origin/dev`는 **추적되는 파일만** 되돌리기 때문에, 이런 추적 안 되는 파일은 아무리 `fetch`/`reset`을 해도 절대 안 지워짐 — 이번에 직접 겪기 전까진 이 사실 자체를 몰랐음.
+
+**어떻게 고쳤나**: `git status --porcelain`으로 미추적 파일을 확인 → 새 정식 구현(`LoginController` + `MemberService.googleLogin`)이 이 기능을 완전히 대체한다는 걸 코드로 재확인 → 미추적 파일 삭제 → 재빌드/재배포.
+
+**알아둘 한계**: 이런 "서버에서만 직접 만든 파일"이 왜 생겼는지(누가, 언제, 왜 커밋을 안 했는지)는 이번엔 추적하지 않음. 앞으로는 배포 서버에서 직접 파일을 새로 만드는 작업 자체를 지양하고, 로컬에서 커밋 후 배포하는 흐름만 쓰는 게 근본 대책.
+
+**면접에서 말할 포인트**: "배포 서버 소스가 git 히스토리와 100% 같을 거라고 가정했다가, `git status --porcelain`으로 실제로는 추적 안 되는 파일이 남아있어서 배포가 깨지는 걸 겪었습니다. `git reset --hard`가 추적 파일만 되돌린다는 걸 직접 겪고 나서야 명확히 이해했고, 이후로는 배포 전에 미추적 파일 유무를 먼저 확인하는 습관이 생겼습니다."
+
+### 19-4. Grype DB가 8주간 방치되어 전체 스캔이 조용히 실패하고 있었음
+
+**뭘 발견했나**: 실제 프로젝트 zip을 업로드해서 스캔 기능을 테스트해보니 전부 "분석 실패"로 끝남. 로그를 보니 `Grype 실행 실패: the vulnerability database was built 8 weeks ago (max allowed age is 5 days)`. `crontab -l`을 찍어보니 원래 매일 새벽 자동으로 `grype db update`가 돌게 되어 있었는데(12번 항목에서 만들어둔 것), grype-cache 전용 EBS 볼륨이 2GiB뿐이라 DB 갱신 과정(다운로드 + 압축 해제/hydrate에 최종 용량의 2배 가까운 공간 필요)에 필요한 여유 공간이 없어서 **매일 밤 조용히 실패**하고 있었음. 사람이 알림을 안 받는 cron 실패라 8주 동안 아무도 눈치 못 챔.
+
+**왜 문제인가**: 취약점 DB가 낡으면 이 서비스의 핵심 기능(취약점 탐지) 자체가 통째로 안 됨. 게다가 "cron이 있으니 자동화됐다"고 안심하고 있었는데, 실패를 감지할 방법이 없어서 실제로는 8주째 죽어있었던 걸 몰랐음 — 자동화는 "성공 여부를 확인할 방법"까지 같이 있어야 진짜 자동화라는 걸 체감함.
+
+**어떻게 고쳤나**: AWS 콘솔에서 grype-cache 볼륨을 2GiB → 8GiB로 확장 → 서버에서 `sudo resize2fs /dev/nvme1n1`로 파일시스템 확장 → `grype db delete && grype db update`로 수동 갱신 성공 확인 → 기존 cron이 이제 정상 작동할 조건이 갖춰졌음을 확인.
+
+**알아둘 한계**: cron 실패를 사람이 감지할 방법이 여전히 없음 (실패해도 아무 알림도 안 옴). 다음 단계로는 cron 명령어 뒤에 실패 시 알림(Slack/이메일 webhook 등)을 붙이거나, `grype db status`를 주기적으로 헬스체크해서 DB 나이가 임계치를 넘으면 알려주는 별도 체크가 필요함 — 지금은 "일단 돌아가게" 고친 상태.
+
+**면접에서 말할 포인트**: "cron으로 자동화해뒀다고 안심했다가, 실패가 조용히 8주간 누적된 걸 실사용 테스트를 하다가 발견했습니다. 이 경험으로 '자동화는 성공/실패를 확인할 수 있는 관측 수단이 같이 있어야 진짜 자동화'라는 걸 배웠고, 근본 원인(볼륨 용량 부족)을 인프라 레벨에서 해결한 뒤 재발 방지를 위한 모니터링을 다음 개선 과제로 남겼습니다."
+
+### 19-5. SBOM 업로드 용량 제한 (Spring 기본값 1MB)
+
+**뭘 발견했나**: 실제 프로젝트(node_modules 없이 프론트 소스만 담아도 4MB대) zip을 업로드하니 `MaxUploadSizeExceededException`으로 실패. `application.properties`에 `multipart` 관련 설정이 아예 없어서, Spring Boot 기본값(1MB)이 그대로 적용되고 있었음 — 작은 테스트 파일(1MB 미만)로만 검증했을 땐 드러나지 않았던 문제.
+
+**왜 문제인가**: 정작 이 도구가 검증하려는 대상인 "실제 프로젝트"는 대부분 1MB를 훌쩍 넘기 때문에, 기본값을 안 바꾼 채로는 데모/실사용 자체가 불가능한 상태였음.
+
+**어떻게 고쳤나**: 코드 재배포 없이 즉시 반영하기 위해, `EnvironmentFile`(19-2에서 만든 것)에 환경변수를 추가하고 서비스만 재시작.
+```
+SPRING_SERVLET_MULTIPART_MAX_FILE_SIZE=50MB
+SPRING_SERVLET_MULTIPART_MAX_REQUEST_SIZE=50MB
+```
+Spring Boot의 relaxed binding(`SPRING_SERVLET_MULTIPART_MAX_FILE_SIZE` → `spring.servlet.multipart.max-file-size`)을 이용해서, 코드/설정 파일을 안 건드리고도 즉시 반영됨.
+
+**알아둘 한계**: 지금은 환경변수로만 존재해서 `application.properties`를 보는 사람은 이 제한이 얼마인지 알 수 없음 — 다음엔 `application.properties`에도 기본값(예: 50MB)을 명시해서, 환경변수가 없어도 최소한의 합리적인 기본값을 갖도록 정리하는 게 필요.
+
+**면접에서 말할 포인트**: "실제 사용 시나리오(진짜 프로젝트 zip)로 라이브 테스트를 해보고 나서야 기본 업로드 제한(1MB)이 실사용에 안 맞는다는 걸 발견했습니다. 작은 테스트 파일로만 검증하면 이런 문제가 안 드러난다는 걸 배웠고, 이후로는 '실제 크기의 데이터로 한 번은 꼭 테스트한다'는 원칙을 세웠습니다."
+
+### 부록: 이미 문서화된 세션 불일치 버그(18번)의 재현
+
+19번 작업을 진행하며 서버를 여러 번 재시작하는 과정에서, 18번 항목에서 이미 고쳤다고 기록해둔 "로그인 UI와 실제 세션 불일치" 증상이 다시 관찰됨(화면은 로그인 상태인데 업로드 시 "로그인이 필요합니다" 실패). 18번의 수정(`GET /api/session` 체크)이 실제 배포된 프론트 빌드에 반영돼 있는지, 아니면 세션 자체가 서버 재시작 직후의 정상적인 만료 상황이라 체크 타이밍(앱 최초 로드 시 1회)을 놓친 것뿐인지는 아직 확인 안 됨 — 다음 작업 때 실제 배포된 프론트 번들에 18번 수정이 포함돼 있는지부터 확인 필요.
+
+---
+
+> Path Traversal 수정은 커밋 885bc98(GitHub PR 기능)에 포함됨 — 같은 파일(SbomFileService.java)을 손보다 함께 커밋됨.

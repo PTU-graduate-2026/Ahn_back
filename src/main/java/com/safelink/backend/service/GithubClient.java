@@ -167,6 +167,37 @@ public class GithubClient {
         return new FileContent(decoded);
     }
 
+    // 디렉터리 경로의 항목 이름 목록을 돌려준다. 그 경로가 없으면(404) 빈 리스트 -
+    // 호출자가 "이 저장소엔 이 디렉터리가 없다"로 해석하도록.
+    public List<String> listDirectoryNamesOrEmpty(String token, String fullName, String path, String ref) {
+        try {
+            String body = restClient.get()
+                    .uri("/repos/" + fullName + "/contents/" + encodePath(path) + "?ref=" + ref)
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                    .retrieve()
+                    .body(String.class);
+            JsonNode array = mapper.readTree(body);
+            List<String> names = new ArrayList<>();
+            if (array.isArray()) {
+                for (JsonNode entry : array) {
+                    names.add(entry.path("name").asText(""));
+                }
+            }
+            return names;
+        } catch (RestClientResponseException e) {
+            if (e.getStatusCode().value() == HttpStatus.NOT_FOUND.value()) {
+                return List.of();
+            }
+            throw translate(e);
+        } catch (RestClientException e) {
+            System.err.println("[github] 연결 실패: " + e.getClass().getSimpleName() + " - " + e.getMessage());
+            throw new GithubApiException("GitHub 연결에 실패했습니다.");
+        } catch (Exception e) {
+            System.err.println("[github] 응답 처리 실패: " + e.getClass().getSimpleName() + " - " + e.getMessage());
+            throw new GithubApiException("GitHub 응답을 처리하지 못했습니다.");
+        }
+    }
+
     // ===== 커밋 (Git Data API로 변경 파일들을 한 커밋에 묶는다) =====
 
     public static class PendingFileChange {
