@@ -79,17 +79,42 @@ public class GithubPrService {
             List<GithubClient.PendingFileChange> pendingChanges = new ArrayList<>();
             Set<String> overrideAppliedPackages = new LinkedHashSet<>();
 
+            String detectedJavaVersion = null;
             if (!npmFixVersions.isEmpty()) {
                 overrideAppliedPackages.addAll(
                         patchNpmFiles(token, repoFullName, newBranch, candidatePaths, npmFixVersions, pendingChanges)
                 );
             }
             if (!javaFixVersions.isEmpty()) {
-                patchPomFiles(token, repoFullName, newBranch, candidatePaths, javaFixVersions, pendingChanges);
+                detectedJavaVersion = patchPomFiles(
+                        token, repoFullName, newBranch, candidatePaths, javaFixVersions, pendingChanges);
             }
 
             if (pendingChanges.isEmpty()) {
                 throw new GithubApiException("선택한 저장소에서 자동 수정 가능한 파일을 찾지 못했습니다.");
+            }
+
+            // 3.5) 이 저장소에 PR을 검증해줄 CI가 이미 있는지 확인.
+            // CI가 없다면, 우리가 직접 검증용 워크플로우를 PR에 같이 커밋해서
+            // "버전 숫자만 바꾸고 끝"이 아니라 실제 install/build가 되는지 - 그것도 이 프로젝트가
+            // 실제로 쓰는 런타임 버전(Java 17 등) 기준으로 - GitHub Actions가 확인하게 한다.
+            // (이 검증은 우리 서버가 아니라 그 저장소 소유자의 GitHub Actions 환경에서 실행된다.)
+            List<String> addedVerifyWorkflows = new ArrayList<>();
+            if (!hasPullRequestCi(token, repoFullName, baseBranch)) {
+                boolean hasPomChange = pendingChanges.stream()
+                        .anyMatch(c -> c.getPath().equals("pom.xml") || c.getPath().endsWith("/pom.xml"));
+
+                if (!npmFixVersions.isEmpty()) {
+                    pendingChanges.add(new GithubClient.PendingFileChange(
+                            ".github/workflows/zcs-verify-npm.yml", buildNpmVerifyWorkflowYaml(baseBranch)));
+                    addedVerifyWorkflows.add("zcs-verify-npm.yml (npm install + build 확인)");
+                }
+                if (hasPomChange) {
+                    String javaVersion = detectedJavaVersion != null ? detectedJavaVersion : "17";
+                    pendingChanges.add(new GithubClient.PendingFileChange(
+                            ".github/workflows/zcs-verify-java.yml", buildJavaVerifyWorkflowYaml(baseBranch, javaVersion)));
+                    addedVerifyWorkflows.add("zcs-verify-java.yml (Java " + javaVersion + " 기준 컴파일 확인)");
+                }
             }
 
             // 4) 변경 파일들을 커밋 1개로 묶어서 반영
@@ -100,7 +125,7 @@ public class GithubPrService {
 
             // 5) PR 생성
             String title = buildPrTitle(fixedPackages);
-            String body = buildPrBody(fixedPackages);
+            String body = buildPrBody(fixedPackages, addedVerifyWorkflows);
             GithubClient.PullRequestResult pr =
                     githubClient.createPullRequest(token, repoFullName, title, body, newBranch, baseBranch);
 
@@ -203,11 +228,15 @@ public class GithubPrService {
         return overrideFixes.keySet();
     }
 
-    private void patchPomFiles(
+    // pom.xml들을 패치하고, 그중 첫 번째로 찾은 pom.xml에서 이 프로젝트가 실제로 쓰는
+    // Java 버전을 추출해서 돌려준다 (검증 워크플로우가 "맞는 JDK"로 컴파일해보도록 하기 위함).
+    // 못 찾으면 null - 호출자가 기본값(17)을 쓴다.
+    private String patchPomFiles(
             String token, String repoFullName, String branch,
             List<String> candidatePaths, Map<String, String> javaFixVersions,
             List<GithubClient.PendingFileChange> pendingChanges
     ) {
+        String detectedJavaVersion = null;
         for (String path : candidatePaths) {
             if (!(path.equals("pom.xml") || path.endsWith("/pom.xml"))) {
                 continue;
@@ -216,9 +245,119 @@ public class GithubPrService {
             if (content == null) {
                 continue;
             }
+            if (detectedJavaVersion == null) {
+                detectedJavaVersion = extractJavaVersion(content.getDecodedContent());
+            }
             dependencyFixPatcher.patchPomXml(content.getDecodedContent(), javaFixVersions)
                     .ifPresent(newXml -> pendingChanges.add(new GithubClient.PendingFileChange(path, newXml)));
         }
+        return detectedJavaVersion;
+    }
+
+    // pom.xml의 <maven.compiler.release>, <maven.compiler.target/source>, <java.version> 중
+    // 먼저 발견되는 것으로 이 프로젝트의 Java 버전을 추정한다. "1.8" 같은 옛 표기는 "8"로 정규화.
+    private String extractJavaVersion(String pomXml) {
+        String[] patterns = {
+                "<maven\\.compiler\\.release>\\s*([0-9.]+)\\s*</maven\\.compiler\\.release>",
+                "<maven\\.compiler\\.target>\\s*([0-9.]+)\\s*</maven\\.compiler\\.target>",
+                "<maven\\.compiler\\.source>\\s*([0-9.]+)\\s*</maven\\.compiler\\.source>",
+                "<java\\.version>\\s*([0-9.]+)\\s*</java\\.version>"
+        };
+        for (String pattern : patterns) {
+            java.util.regex.Matcher matcher = java.util.regex.Pattern.compile(pattern).matcher(pomXml);
+            if (matcher.find()) {
+                String version = matcher.group(1);
+                return version.startsWith("1.") ? version.substring(2) : version;
+            }
+        }
+        return null;
+    }
+
+    // 이 저장소(base 브랜치)에 이미 pull_request 트리거를 가진 워크플로우가 있는지 확인.
+    // .github/workflows 디렉터리가 없거나(404) 비어있으면 CI 없음으로 간주.
+    // yml 내용까지 완전히 파싱하진 않고, "pull_request" 문자열이 트리거 섹션에 있는지 정도의
+    // 느슨한 검사만 한다 - 오탐(이미 CI 있는데 없다고 판단)보다 과탐(CI 없는데 하나 더 추가)이
+    // 안전한 방향이라 완벽할 필요는 없다.
+    private boolean hasPullRequestCi(String token, String repoFullName, String baseBranch) {
+        List<String> workflowFiles;
+        try {
+            workflowFiles = githubClient.listDirectoryNamesOrEmpty(
+                    token, repoFullName, ".github/workflows", baseBranch);
+        } catch (GithubApiException e) {
+            // 목록 조회 자체가 실패하면(권한 등) 있는지 없는지 알 수 없으니, 안전하게 "이미 있다"고
+            // 간주해서 우리가 워크플로우를 추가하지 않는다 (섣불리 남의 저장소에 파일을 더 얹지 않기 위함).
+            return true;
+        }
+
+        for (String fileName : workflowFiles) {
+            if (!fileName.endsWith(".yml") && !fileName.endsWith(".yaml")) {
+                continue;
+            }
+            GithubClient.FileContent content = githubClient.getFileContentOrNull(
+                    token, repoFullName, ".github/workflows/" + fileName, baseBranch);
+            if (content == null) {
+                continue;
+            }
+            String normalized = content.getDecodedContent().replaceAll("\\s+", " ");
+            if (normalized.contains("pull_request")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ZeroCheck SBOM이 이 저장소에 추가하는 최소 검증 워크플로우 (npm).
+    // npm install이 실제로 되는지, build 스크립트가 있다면 그것까지 통과하는지 GitHub Actions
+    // (그 저장소 소유자의 인프라) 위에서 확인한다 - 우리 서버에서 남의 코드를 실행하지 않기 위함.
+    private String buildNpmVerifyWorkflowYaml(String baseBranch) {
+        return "name: ZCS 자동 검증 (npm)\n" +
+                "\n" +
+                "# ZeroCheck SBOM이 이 PR을 열면서 자동으로 추가한 워크플로우입니다.\n" +
+                "# 이 저장소에 기존 CI가 없어서, 버전을 올린 의존성이 실제로 설치/빌드되는지 확인합니다.\n" +
+                "on:\n" +
+                "  pull_request:\n" +
+                "    branches:\n" +
+                "      - \"" + baseBranch + "\"\n" +
+                "\n" +
+                "jobs:\n" +
+                "  zcs-verify-npm:\n" +
+                "    runs-on: ubuntu-latest\n" +
+                "    steps:\n" +
+                "      - uses: actions/checkout@v4\n" +
+                "      - uses: actions/setup-node@v4\n" +
+                "        with:\n" +
+                "          node-version: 20\n" +
+                "      - name: 의존성 설치 확인\n" +
+                "        run: npm install\n" +
+                "      - name: 빌드 확인 (build 스크립트가 있는 경우만 실행)\n" +
+                "        run: npm run build --if-present\n";
+    }
+
+    // ZeroCheck SBOM이 이 저장소에 추가하는 최소 검증 워크플로우 (Java/Maven).
+    // 이 프로젝트가 실제로 쓰는 Java 버전(pom.xml에서 추출, 못 찾으면 17)으로 설정한 뒤
+    // `mvn compile`을 돌려서, 올린 의존성 버전이 그 Java 버전과 호환되는지 확인한다.
+    // (예: 프로젝트가 Java 17인데 새 버전이 Java 21 클래스 파일을 요구하면 여기서 컴파일 에러로 잡힘.)
+    private String buildJavaVerifyWorkflowYaml(String baseBranch, String javaVersion) {
+        return "name: ZCS 자동 검증 (Java)\n" +
+                "\n" +
+                "# ZeroCheck SBOM이 이 PR을 열면서 자동으로 추가한 워크플로우입니다.\n" +
+                "# pom.xml에서 올린 의존성 버전이 이 프로젝트의 Java " + javaVersion + " 환경에서 실제로 컴파일되는지 확인합니다.\n" +
+                "on:\n" +
+                "  pull_request:\n" +
+                "    branches:\n" +
+                "      - \"" + baseBranch + "\"\n" +
+                "\n" +
+                "jobs:\n" +
+                "  zcs-verify-java:\n" +
+                "    runs-on: ubuntu-latest\n" +
+                "    steps:\n" +
+                "      - uses: actions/checkout@v4\n" +
+                "      - uses: actions/setup-java@v4\n" +
+                "        with:\n" +
+                "          distribution: temurin\n" +
+                "          java-version: \"" + javaVersion + "\"\n" +
+                "      - name: 의존성 해결 + 컴파일 확인 (Java " + javaVersion + ")\n" +
+                "        run: mvn -B compile\n";
     }
 
     // PR 제목/본문에 쓸 "실제로 고친 패키지" 요약. ScanResult에서 CVE/심각도를 붙인다.
@@ -265,25 +404,61 @@ public class GithubPrService {
     private String buildPrTitle(List<FixedPackageInfo> fixedPackages) {
         long critical = fixedPackages.stream().filter(p -> "Critical".equalsIgnoreCase(p.getSeverity())).count();
         long high = fixedPackages.stream().filter(p -> "High".equalsIgnoreCase(p.getSeverity())).count();
+        boolean hasMajorBump = fixedPackages.stream()
+                .anyMatch(p -> isMajorVersionBump(p.getCurrentVersion(), p.getTargetVersion()));
+        String prefix = hasMajorBump ? "[Major 버전 변경 포함] " : "";
 
         if (critical == 0 && high == 0) {
-            return "ZCS 자동 보안 수정: 취약점 " + fixedPackages.size() + "건";
+            return prefix + "ZCS 자동 보안 수정: 취약점 " + fixedPackages.size() + "건";
         }
-        return "ZCS 자동 보안 수정: Critical " + critical + "건, High " + high + "건 외";
+        return prefix + "ZCS 자동 보안 수정: Critical " + critical + "건, High " + high + "건 외";
     }
 
-    private String buildPrBody(List<FixedPackageInfo> fixedPackages) {
+    private String buildPrBody(List<FixedPackageInfo> fixedPackages, List<String> addedVerifyWorkflows) {
+        boolean hasMajorBump = fixedPackages.stream()
+                .anyMatch(p -> isMajorVersionBump(p.getCurrentVersion(), p.getTargetVersion()));
+
         StringBuilder body = new StringBuilder();
+        if (!addedVerifyWorkflows.isEmpty()) {
+            body.append("> ✅ **이 PR에는 자동 빌드 검증 워크플로우가 함께 포함되어 있습니다.**\n");
+            body.append("> 이 저장소에 기존 CI가 없어서, 올린 의존성 버전이 실제로 이 프로젝트에서 설치/컴파일되는지 ")
+                    .append("확인하는 워크플로우를 추가했습니다:\n");
+            for (String workflow : addedVerifyWorkflows) {
+                body.append("> - `").append(workflow).append("`\n");
+            }
+            body.append("> 이 PR 하단의 체크(check) 결과가 모두 ✅인지 확인한 뒤 머지하세요. ")
+                    .append("(이 검증은 GitHub의 인프라에서 실행되며, ZeroCheck SBOM 서버와는 무관합니다.)\n\n");
+        } else {
+            body.append("> ⚠️ **이 PR의 실제 설치/빌드 통과 여부는 이 저장소의 기존 CI 결과로 확인하세요.**\n");
+            body.append("> ZeroCheck SBOM은 취약점 DB가 알려주는 수정 버전으로 `package.json`/`package-lock.json`/`pom.xml`의 ")
+                    .append("버전 숫자만 변경했습니다. 이 저장소엔 이미 CI가 설정되어 있으니, 이 PR에 대한 체크 결과가 ")
+                    .append("통과했는지 확인한 뒤 머지하세요.\n\n");
+        }
+
+        if (hasMajorBump) {
+            body.append("> 🚨 **Major 버전 변경이 포함되어 있습니다.** ")
+                    .append("Major 버전 업그레이드는 API/동작 방식이 바뀌어 애플리케이션이 깨질 가능성이 특히 높습니다. ")
+                    .append("아래 표에서 `⚠️ Major` 표시된 패키지는 더 꼼꼼히 확인해주세요.\n\n");
+        }
+
         body.append("ZeroCheck SBOM이 자동으로 수정한 취약 패키지 목록입니다.\n\n");
         body.append("| 패키지 | 현재 버전 | 수정 버전 | 심각도 | 취약점 | 비고 |\n");
         body.append("|---|---|---|---|---|---|\n");
         for (FixedPackageInfo info : fixedPackages) {
+            boolean majorBump = isMajorVersionBump(info.getCurrentVersion(), info.getTargetVersion());
+            List<String> notes = new ArrayList<>();
+            if (majorBump) {
+                notes.add("⚠️ Major 버전 변경");
+            }
+            if (info.isViaOverride()) {
+                notes.add("전이 의존성 → `overrides`로 강제 고정");
+            }
             body.append("| ").append(info.getPkgName())
                     .append(" | ").append(nullToDash(info.getCurrentVersion()))
                     .append(" | ").append(nullToDash(info.getTargetVersion()))
                     .append(" | ").append(nullToDash(info.getSeverity()))
                     .append(" | ").append(nullToDash(info.getVulnId()))
-                    .append(" | ").append(info.isViaOverride() ? "전이 의존성 → `overrides`로 강제 고정" : "")
+                    .append(" | ").append(notes.isEmpty() ? "" : String.join(", ", notes))
                     .append(" |\n");
         }
         body.append("\n---\n");
@@ -291,6 +466,33 @@ public class GithubPrService {
                 .append("`package-lock.json`을 재생성해주세요.\n\n");
         body.append("ZeroCheck SBOM에서 자동 생성된 PR입니다.");
         return body.toString();
+    }
+
+    // 현재 버전과 수정 버전의 첫 번째 숫자(major)가 다르면 major 버전 변경으로 간주.
+    // 버전 문자열을 파싱할 수 없는 경우(비표준 포맷 등)는 안전하게 "major 변경 아님"으로 취급.
+    private boolean isMajorVersionBump(String currentVersion, String targetVersion) {
+        Integer currentMajor = parseMajorVersion(currentVersion);
+        Integer targetMajor = parseMajorVersion(targetVersion);
+        if (currentMajor == null || targetMajor == null) {
+            return false;
+        }
+        return !currentMajor.equals(targetMajor);
+    }
+
+    private Integer parseMajorVersion(String version) {
+        if (version == null || version.isBlank() || "-".equals(version)) {
+            return null;
+        }
+        String firstSegment = version.split("\\.")[0];
+        String digits = firstSegment.replaceAll("[^0-9].*$", "");
+        if (digits.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(digits);
+        } catch (NumberFormatException e) {
+            return null;
+        }
     }
 
     private String nullToDash(String value) {
