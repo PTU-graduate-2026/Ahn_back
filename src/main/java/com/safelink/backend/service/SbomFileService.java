@@ -65,6 +65,11 @@ public class SbomFileService {
     @Autowired
     private DependencyFixPatcher dependencyFixPatcher;
 
+    // 저장소 없는 ZIP 경로에서 실제 install/compile 검증을 대신 해주는 격리 워커 클라이언트.
+    // (LEARNING_NOTES.md 21번, build-verify-worker/) 워커 미설정 시 자동으로 이 단계를 건너뜀.
+    @Autowired
+    private BuildVerifyClient buildVerifyClient;
+
     // Grype 취약점 DB 캐시 경로. 기본값은 배포 서버(EC2)의 EBS 마운트 경로(/mnt/grype-cache).
     // resolveGrypeCacheDir()에서 이 경로를 못 쓰는 환경이면 자동으로 홈 디렉토리 밑으로 대체함.
     @Value("${app.grype.cache-dir}")
@@ -603,10 +608,12 @@ public class SbomFileService {
             }
 
             // GitHub PR 경로는 대상 저장소의 GitHub Actions에서 설치/빌드를 검증받을 수 있지만,
-            // ZIP 다운로드는 그냥 파일 뭉치라 그런 검증을 받을 곳이 없다. 그래서 최소한
-            // "이 변경이 검증되지 않았다"는 사실과 major 버전 변경 여부를 zip 안에 파일로 남겨서
-            // 사용자가 무엇이 바뀌었는지 모른 채 그대로 적용하는 일이 없게 한다.
-            writeFixSummaryFile(extractDir, fileSeq, npmFixVersions, javaFixVersions);
+            // ZIP 다운로드는 그냥 파일 뭉치라 그런 검증을 받을 곳이 없었다. 그래서 격리 빌드검증
+            // 워커(LEARNING_NOTES.md 21번)에 직접 물어봐서 실제로 install/compile이 되는지 확인하고,
+            // 워커가 없거나 실패하면(네트워크 문제 등) 기존처럼 "검증 안 됨" 경고문으로 폴백한다.
+            BuildVerifyClient.VerifyResult npmVerify = runNpmVerification(extractDir, npmFixVersions);
+            BuildVerifyClient.VerifyResult javaVerify = runJavaVerification(extractDir, javaFixVersions);
+            writeFixSummaryFile(extractDir, fileSeq, npmFixVersions, javaFixVersions, npmVerify, javaVerify);
 
             Path outputZip = Files.createTempFile("fixed-" + fileSeq + "-", ".zip");
             zipDirectory(extractDir, outputZip);
@@ -620,10 +627,117 @@ public class SbomFileService {
         }
     }
 
-    // ZIP 안에 남기는 "이 자동 수정, 검증 안 됐습니다" 안내 파일.
-    // GithubPrService의 PR 본문 경고와 같은 취지 - 여긴 GitHub Actions가 없어서 파일로 남긴다.
+    // npmFixVersions가 있으면, package.json이 있는 가장 얕은(루트에 가까운) 디렉터리를 통째로
+    // 압축해서 워커에 보내 npm install 검증을 요청한다. package.json을 못 찾으면 건너뜀(attempted=false).
+    private BuildVerifyClient.VerifyResult runNpmVerification(Path extractDir, Map<String, String> npmFixVersions) {
+        if (npmFixVersions.isEmpty() || !buildVerifyClient.isConfigured()) {
+            return null;
+        }
+        try {
+            Path npmRoot = findShallowestPackageJsonDir(extractDir);
+            if (npmRoot == null) {
+                return null;
+            }
+            byte[] zipBytes = zipDirectoryToBytes(npmRoot);
+            return buildVerifyClient.verify(zipBytes, "npm", null);
+        } catch (Exception e) {
+            System.err.println("[fix-zip] npm 검증 준비 실패: " + e.getMessage());
+            return null;
+        }
+    }
+
+    // javaFixVersions가 있으면, 첫 번째로 발견되는 pom.xml의 디렉터리를 압축해서 워커에 보내
+    // mvn compile 검증을 요청한다. pom.xml에서 Java 버전을 추정해 그 버전으로 검증하게 한다.
+    private BuildVerifyClient.VerifyResult runJavaVerification(Path extractDir, Map<String, String> javaFixVersions) {
+        if (javaFixVersions.isEmpty() || !buildVerifyClient.isConfigured()) {
+            return null;
+        }
+        try {
+            Path pomFile = findFirstPomFile(extractDir);
+            if (pomFile == null) {
+                return null;
+            }
+            String javaVersion = extractJavaVersion(Files.readString(pomFile));
+            byte[] zipBytes = zipDirectoryToBytes(pomFile.getParent());
+            return buildVerifyClient.verify(zipBytes, "java", javaVersion);
+        } catch (Exception e) {
+            System.err.println("[fix-zip] java 검증 준비 실패: " + e.getMessage());
+            return null;
+        }
+    }
+
+    private Path findShallowestPackageJsonDir(Path root) throws IOException {
+        try (var stream = Files.walk(root)) {
+            return stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> "package.json".equals(p.getFileName().toString()))
+                    .min(Comparator.comparingInt(Path::getNameCount))
+                    .map(Path::getParent)
+                    .orElse(null);
+        }
+    }
+
+    private Path findFirstPomFile(Path root) throws IOException {
+        try (var stream = Files.walk(root)) {
+            return stream
+                    .filter(Files::isRegularFile)
+                    .filter(p -> "pom.xml".equals(p.getFileName().toString()))
+                    .min(Comparator.comparingInt(Path::getNameCount))
+                    .orElse(null);
+        }
+    }
+
+    // GithubPrService.extractJavaVersion()과 동일한 판단 기준(같은 정규식) - 저장소 연동이 아니라
+    // 로컬에서 압축 해제된 파일을 다루는 맥락이라 별도 구현을 둔다.
+    private String extractJavaVersion(String pomXml) {
+        String[] patterns = {
+                "<maven\\.compiler\\.release>\\s*([0-9.]+)\\s*</maven\\.compiler\\.release>",
+                "<maven\\.compiler\\.target>\\s*([0-9.]+)\\s*</maven\\.compiler\\.target>",
+                "<maven\\.compiler\\.source>\\s*([0-9.]+)\\s*</maven\\.compiler\\.source>",
+                "<java\\.version>\\s*([0-9.]+)\\s*</java\\.version>"
+        };
+        for (String pattern : patterns) {
+            var matcher = java.util.regex.Pattern.compile(pattern).matcher(pomXml);
+            if (matcher.find()) {
+                String version = matcher.group(1);
+                return version.startsWith("1.") ? version.substring(2) : version;
+            }
+        }
+        return null;
+    }
+
+    // 디렉터리 하나를 파일로 안 쓰고 바로 메모리에서 zip 바이트로 만든다(워커에 업로드하기 위함).
+    private byte[] zipDirectoryToBytes(Path sourceDir) throws IOException {
+        var baos = new java.io.ByteArrayOutputStream();
+        try (
+                ZipOutputStream zos = new ZipOutputStream(baos);
+                var stream = Files.walk(sourceDir)
+        ) {
+            List<Path> paths = stream.sorted(Comparator.comparing(Path::toString)).toList();
+            for (Path path : paths) {
+                if (path.equals(sourceDir) || isInExcludedDir(sourceDir.relativize(path).toString())) {
+                    continue;
+                }
+                String entryName = sourceDir.relativize(path).toString();
+                if (Files.isDirectory(path)) {
+                    zos.putNextEntry(new ZipEntry(entryName.endsWith("/") ? entryName : entryName + "/"));
+                    zos.closeEntry();
+                    continue;
+                }
+                zos.putNextEntry(new ZipEntry(entryName));
+                Files.copy(path, zos);
+                zos.closeEntry();
+            }
+        }
+        return baos.toByteArray();
+    }
+
+    // ZIP 안에 남기는 "이 자동 수정, 검증 결과" 안내 파일.
+    // GithubPrService의 PR 본문과 같은 취지 - 여긴 GitHub Actions가 없어서 파일로 남긴다.
+    // npmVerify/javaVerify는 null일 수 있음(해당 타입 수정이 없거나, 워커가 설정 안 된 경우).
     private void writeFixSummaryFile(
-            Path extractDir, Long fileSeq, Map<String, String> npmFixVersions, Map<String, String> javaFixVersions
+            Path extractDir, Long fileSeq, Map<String, String> npmFixVersions, Map<String, String> javaFixVersions,
+            BuildVerifyClient.VerifyResult npmVerify, BuildVerifyClient.VerifyResult javaVerify
     ) {
         Map<String, String> allFixes = new LinkedHashMap<>();
         allFixes.putAll(npmFixVersions);
@@ -643,11 +757,31 @@ public class SbomFileService {
         StringBuilder body = new StringBuilder();
         body.append("이 파일은 ZeroCheck SBOM이 자동으로 만든 안내문입니다.\n");
         body.append("=================================================\n\n");
-        body.append("[중요] 이 ZIP 안의 버전 변경은 빌드/설치 검증을 거치지 않았습니다.\n");
-        body.append("취약점 DB가 알려주는 수정 버전으로 package.json/pom.xml의 버전 숫자만 바꿨을 뿐,\n");
-        body.append("이 프로젝트에서 실제로 설치/빌드/실행이 되는지는 확인하지 않았습니다.\n");
-        body.append("반드시 적용 후 npm install / mvn compile 등을 직접 실행해서 확인한 뒤 사용하세요.\n");
-        body.append("(GitHub 저장소가 있다면 \"GitHub PR로 자동 수정 올리기\" 기능은 이 검증을 자동으로 해줍니다.)\n\n");
+
+        boolean anyAttempted = (npmVerify != null && npmVerify.attempted) || (javaVerify != null && javaVerify.attempted);
+        boolean anyFailed = (npmVerify != null && npmVerify.attempted && !npmVerify.success)
+                || (javaVerify != null && javaVerify.attempted && !javaVerify.success);
+
+        if (anyAttempted) {
+            body.append(anyFailed
+                    ? "[중요] 격리된 환경에서 실제로 install/compile을 돌려봤고, 문제를 발견했습니다.\n\n"
+                    : "[확인됨] 격리된 환경에서 실제로 install/compile을 돌려봤고, 정상 통과했습니다.\n\n");
+            appendVerifySection(body, "npm (package.json)", npmVerify);
+            appendVerifySection(body, "Java (pom.xml)", javaVerify);
+            body.append("주의: 이 검증은 \"설치/컴파일이 되는가\"까지만 확인한 것입니다.\n");
+            body.append("이 프로젝트의 실제 테스트/기능이 정상 동작하는지는 별도로 직접 확인하세요.\n\n");
+        } else {
+            body.append("[중요] 이 ZIP 안의 버전 변경은 빌드/설치 검증을 거치지 않았습니다.\n");
+            String reason = npmVerify != null ? npmVerify.failureReason
+                    : javaVerify != null ? javaVerify.failureReason : null;
+            if (reason != null && !reason.isBlank()) {
+                body.append("(사유: ").append(reason).append(")\n");
+            }
+            body.append("취약점 DB가 알려주는 수정 버전으로 package.json/pom.xml의 버전 숫자만 바꿨을 뿐,\n");
+            body.append("이 프로젝트에서 실제로 설치/빌드/실행이 되는지는 확인하지 않았습니다.\n");
+            body.append("반드시 적용 후 npm install / mvn compile 등을 직접 실행해서 확인한 뒤 사용하세요.\n");
+            body.append("(GitHub 저장소가 있다면 \"GitHub PR로 자동 수정 올리기\" 기능은 이 검증을 자동으로 해줍니다.)\n\n");
+        }
 
         body.append("변경된 패키지 목록\n");
         body.append("-------------------------------------------------\n");
@@ -676,6 +810,35 @@ public class SbomFileService {
             // 안내 파일 하나 못 쓴다고 전체 다운로드를 실패시키진 않는다 - 로그만 남긴다.
             System.err.println("[fix-zip] 안내 파일 작성 실패: " + e.getMessage());
         }
+    }
+
+    // 워커 검증 결과 하나(npm 또는 java)를 사람이 읽을 안내문 형태로 붙인다.
+    // result가 null이거나 attempted=false면(해당 타입 수정이 없었거나 워커 미도달) 아무것도 안 씀 -
+    // "검증 안 됨" 총평은 writeFixSummaryFile 상단에서 이미 처리함.
+    private void appendVerifySection(StringBuilder body, String label, BuildVerifyClient.VerifyResult result) {
+        if (result == null || !result.attempted) {
+            return;
+        }
+        body.append("- ").append(label).append(": ")
+                .append(result.success ? "성공" : (result.timedOut ? "시간 초과" : "실패"))
+                .append("\n");
+        for (String warning : result.criticalWarnings) {
+            body.append("    [!!] ").append(warning).append("\n");
+        }
+        for (String warning : result.warnings) {
+            body.append("    [!] ").append(warning).append("\n");
+        }
+        if (!result.success && result.criticalWarnings.isEmpty() && !result.timedOut) {
+            // exit code 실패인데 critical 경고로 안 잡힌 경우 - 원인 로그 일부라도 보여줌
+            String logSnippet = result.log.length() > 500 ? result.log.substring(result.log.length() - 500) : result.log;
+            if (!logSnippet.isBlank()) {
+                body.append("    로그(마지막 500자):\n");
+                for (String line : logSnippet.split("\n")) {
+                    body.append("      ").append(line).append("\n");
+                }
+            }
+        }
+        body.append("\n");
     }
 
     // 현재 버전과 수정 버전의 첫 번째 숫자(major)가 다르면 major 버전 변경으로 간주.
