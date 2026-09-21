@@ -70,6 +70,9 @@ public class BuildVerifyClient {
         VerifyResult result = new VerifyResult();
 
         if (!isConfigured()) {
+            // 이 분기가 예전엔 아무 로그도 안 남겨서, 워커가 아예 호출되는지조차 알 수 없었던
+            // "조용한 실패"의 유력 용의자였음 - 이제는 반드시 로그를 남김.
+            System.out.println("[build-verify] 워커 미설정(workerUrl 비어있음) - 검증 단계 건너뜀");
             result.attempted = false;
             result.failureReason = "빌드검증 워커가 설정되지 않아 이 단계는 건너뜀(설치/컴파일 여부는 직접 확인 필요).";
             return result;
@@ -89,6 +92,10 @@ public class BuildVerifyClient {
             if (javaVersion != null && !javaVersion.isBlank()) {
                 body.add("javaVersion", javaVersion);
             }
+
+            // 성공 시에는 로그가 하나도 안 남아서 "워커까지 도달했는지" 자체를 알 수 없던 문제가 있었음.
+            // 호출 시작/끝을 항상 로그로 남겨서 백엔드 쪽에서도 요청 흐름을 추적할 수 있게 함.
+            System.out.println("[build-verify] 워커 호출 시작: type=" + type + ", size=" + zipBytes.length + "bytes, url=" + workerUrl);
 
             String response = client().post()
                     .uri(workerUrl.replaceAll("/+$", "") + "/verify")
@@ -111,6 +118,7 @@ public class BuildVerifyClient {
             for (JsonNode n : warningsNode.path("warning")) {
                 result.warnings.add(n.asText());
             }
+            System.out.println("[build-verify] 워커 호출 완료: success=" + result.success + ", timedOut=" + result.timedOut);
             return result;
         } catch (RestClientException e) {
             System.err.println("[build-verify] 워커 호출 실패: " + e.getMessage());

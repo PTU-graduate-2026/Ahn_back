@@ -623,6 +623,10 @@ public class SbomFileService {
             // (아래 catch (Exception e)에 잡히면 500으로 뭉개져서 구분이 안 됨)
             throw e;
         } catch (Exception e) {
+            // 이 catch가 예외를 조용히 감싸기만 하고 로그를 안 남겨서, 정확히 어느 단계에서
+            // 실패했는지(압축 해제/버전 수정/빌드검증 호출/재압축) 로그로 구분이 안 됐던 문제가 있었음.
+            System.err.println("[fix-zip][fileSeq=" + fileSeq + "] 수정된 ZIP 생성 실패: " + e);
+            e.printStackTrace();
             throw new RuntimeException("수정된 ZIP 생성 실패: " + e.getMessage(), e);
         }
     }
