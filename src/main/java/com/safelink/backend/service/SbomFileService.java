@@ -602,6 +602,12 @@ public class SbomFileService {
                 throw new IllegalArgumentException("수정할 package.json, package-lock.json 또는 pom.xml을 찾지 못했습니다.");
             }
 
+            // GitHub PR 경로는 대상 저장소의 GitHub Actions에서 설치/빌드를 검증받을 수 있지만,
+            // ZIP 다운로드는 그냥 파일 뭉치라 그런 검증을 받을 곳이 없다. 그래서 최소한
+            // "이 변경이 검증되지 않았다"는 사실과 major 버전 변경 여부를 zip 안에 파일로 남겨서
+            // 사용자가 무엇이 바뀌었는지 모른 채 그대로 적용하는 일이 없게 한다.
+            writeFixSummaryFile(extractDir, fileSeq, npmFixVersions, javaFixVersions);
+
             Path outputZip = Files.createTempFile("fixed-" + fileSeq + "-", ".zip");
             zipDirectory(extractDir, outputZip);
             return outputZip;
@@ -611,6 +617,91 @@ public class SbomFileService {
             throw e;
         } catch (Exception e) {
             throw new RuntimeException("수정된 ZIP 생성 실패: " + e.getMessage(), e);
+        }
+    }
+
+    // ZIP 안에 남기는 "이 자동 수정, 검증 안 됐습니다" 안내 파일.
+    // GithubPrService의 PR 본문 경고와 같은 취지 - 여긴 GitHub Actions가 없어서 파일로 남긴다.
+    private void writeFixSummaryFile(
+            Path extractDir, Long fileSeq, Map<String, String> npmFixVersions, Map<String, String> javaFixVersions
+    ) {
+        Map<String, String> allFixes = new LinkedHashMap<>();
+        allFixes.putAll(npmFixVersions);
+        allFixes.putAll(javaFixVersions);
+
+        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        Map<String, ScanResult> bestMatchByPkg = new LinkedHashMap<>();
+        for (ScanResult result : results) {
+            String fixed = allFixes.get(result.getPkgName());
+            if (fixed == null || !fixed.equals(result.getFixedVer())) {
+                continue;
+            }
+            bestMatchByPkg.putIfAbsent(result.getPkgName(), result);
+        }
+
+        boolean hasMajorBump = false;
+        StringBuilder body = new StringBuilder();
+        body.append("이 파일은 ZeroCheck SBOM이 자동으로 만든 안내문입니다.\n");
+        body.append("=================================================\n\n");
+        body.append("[중요] 이 ZIP 안의 버전 변경은 빌드/설치 검증을 거치지 않았습니다.\n");
+        body.append("취약점 DB가 알려주는 수정 버전으로 package.json/pom.xml의 버전 숫자만 바꿨을 뿐,\n");
+        body.append("이 프로젝트에서 실제로 설치/빌드/실행이 되는지는 확인하지 않았습니다.\n");
+        body.append("반드시 적용 후 npm install / mvn compile 등을 직접 실행해서 확인한 뒤 사용하세요.\n");
+        body.append("(GitHub 저장소가 있다면 \"GitHub PR로 자동 수정 올리기\" 기능은 이 검증을 자동으로 해줍니다.)\n\n");
+
+        body.append("변경된 패키지 목록\n");
+        body.append("-------------------------------------------------\n");
+        for (Map.Entry<String, String> entry : allFixes.entrySet()) {
+            ScanResult match = bestMatchByPkg.get(entry.getKey());
+            String currentVersion = match != null ? match.getPkgVersion() : "-";
+            boolean majorBump = isMajorVersionBump(currentVersion, entry.getValue());
+            if (majorBump) {
+                hasMajorBump = true;
+            }
+            body.append("- ").append(entry.getKey())
+                    .append(": ").append(currentVersion).append(" -> ").append(entry.getValue())
+                    .append(majorBump ? "  [!! Major 버전 변경 !!]" : "")
+                    .append("\n");
+        }
+
+        if (hasMajorBump) {
+            body.append("\n[!!] Major 버전으로 올라간 패키지가 있습니다.\n");
+            body.append("Major 버전 업그레이드는 API/동작 방식이 바뀌어 애플리케이션이 깨질 가능성이 특히 높으니\n");
+            body.append("더 꼼꼼히 확인해주세요.\n");
+        }
+
+        try {
+            Files.writeString(extractDir.resolve("ZCS_주의사항.txt"), body.toString());
+        } catch (IOException e) {
+            // 안내 파일 하나 못 쓴다고 전체 다운로드를 실패시키진 않는다 - 로그만 남긴다.
+            System.err.println("[fix-zip] 안내 파일 작성 실패: " + e.getMessage());
+        }
+    }
+
+    // 현재 버전과 수정 버전의 첫 번째 숫자(major)가 다르면 major 버전 변경으로 간주.
+    // GithubPrService의 동일 로직과 같은 판단 기준 (버전 파싱 실패 시 안전하게 false).
+    private boolean isMajorVersionBump(String currentVersion, String targetVersion) {
+        Integer currentMajor = parseMajorVersionPart(currentVersion);
+        Integer targetMajor = parseMajorVersionPart(targetVersion);
+        if (currentMajor == null || targetMajor == null) {
+            return false;
+        }
+        return !currentMajor.equals(targetMajor);
+    }
+
+    private Integer parseMajorVersionPart(String version) {
+        if (version == null || version.isBlank() || "-".equals(version)) {
+            return null;
+        }
+        String firstSegment = version.split("\\.")[0];
+        String digits = firstSegment.replaceAll("[^0-9].*$", "");
+        if (digits.isBlank()) {
+            return null;
+        }
+        try {
+            return Integer.parseInt(digits);
+        } catch (NumberFormatException e) {
+            return null;
         }
     }
 

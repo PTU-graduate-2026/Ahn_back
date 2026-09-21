@@ -1,0 +1,15 @@
+{
+  "name": "zcs-build-verify-worker",
+  "version": "1.0.0",
+  "private": true,
+  "description": "저장소 없는 ZIP 프로젝트의 실제 빌드(npm install / mvn compile) 검증을 격리된 도커 컨테이너에서 대신 수행하는 워커. 백엔드 EC2에서만 호출 가능하도록 네트워크/인증으로 제한.",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "adm-zip": "^0.6.1",
+    "express": "^4.19.2",
+    "multer": "^2.0.0"
+  }
+}
