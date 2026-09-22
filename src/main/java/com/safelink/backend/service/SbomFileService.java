@@ -37,6 +37,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.zip.ZipEntry;
 import java.util.stream.Collectors;
 import java.util.zip.ZipInputStream;
@@ -611,8 +612,14 @@ public class SbomFileService {
             // ZIP 다운로드는 그냥 파일 뭉치라 그런 검증을 받을 곳이 없었다. 그래서 격리 빌드검증
             // 워커(LEARNING_NOTES.md 21번)에 직접 물어봐서 실제로 install/compile이 되는지 확인하고,
             // 워커가 없거나 실패하면(네트워크 문제 등) 기존처럼 "검증 안 됨" 경고문으로 폴백한다.
-            BuildVerifyClient.VerifyResult npmVerify = runNpmVerification(extractDir, npmFixVersions);
-            BuildVerifyClient.VerifyResult javaVerify = runJavaVerification(extractDir, javaFixVersions);
+            // npm/Java 검증을 순차로 돌리면 둘 다 있는 프로젝트는 대기 시간이 거의 두 배가 됨.
+            // 워커 호출은 서로 독립적(서로 다른 zip, 서로 다른 컨테이너)이라 동시에 돌려도 안전해서 병렬화함.
+            CompletableFuture<BuildVerifyClient.VerifyResult> npmFuture =
+                    CompletableFuture.supplyAsync(() -> runNpmVerification(extractDir, npmFixVersions));
+            CompletableFuture<BuildVerifyClient.VerifyResult> javaFuture =
+                    CompletableFuture.supplyAsync(() -> runJavaVerification(extractDir, javaFixVersions));
+            BuildVerifyClient.VerifyResult npmVerify = npmFuture.join();
+            BuildVerifyClient.VerifyResult javaVerify = javaFuture.join();
             writeFixSummaryFile(extractDir, fileSeq, npmFixVersions, javaFixVersions, npmVerify, javaVerify);
 
             Path outputZip = Files.createTempFile("fixed-" + fileSeq + "-", ".zip");
@@ -768,11 +775,12 @@ public class SbomFileService {
 
         if (anyAttempted) {
             body.append(anyFailed
-                    ? "[중요] 격리된 환경에서 실제로 install/compile을 돌려봤고, 문제를 발견했습니다.\n\n"
-                    : "[확인됨] 격리된 환경에서 실제로 install/compile을 돌려봤고, 정상 통과했습니다.\n\n");
+                    ? "[중요] 격리된 환경에서 실제로 설치(npm)/컴파일(Java)을 돌려봤고, 문제를 발견했습니다.\n\n"
+                    : "[확인됨] 격리된 환경에서 실제로 설치(npm)/컴파일(Java)을 돌려봤고, 정상 통과했습니다.\n\n");
             appendVerifySection(body, "npm (package.json)", npmVerify);
             appendVerifySection(body, "Java (pom.xml)", javaVerify);
-            body.append("주의: 이 검증은 \"설치/컴파일이 되는가\"까지만 확인한 것입니다.\n");
+            body.append("주의: npm은 \"설치(npm install)가 되는가\", Java는 \"컴파일이 되는가\"까지만 확인한 것입니다.\n");
+            body.append("(npm은 실제 프로덕션 빌드까지는 돌리지 않습니다 - 버전과 무관한 이유로 빌드가 실패해 오탐이 생기는 것을 피하기 위함입니다.)\n");
             body.append("이 프로젝트의 실제 테스트/기능이 정상 동작하는지는 별도로 직접 확인하세요.\n\n");
         } else {
             body.append("[중요] 이 ZIP 안의 버전 변경은 빌드/설치 검증을 거치지 않았습니다.\n");
