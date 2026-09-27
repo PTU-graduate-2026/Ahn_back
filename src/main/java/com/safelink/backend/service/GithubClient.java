@@ -148,7 +148,8 @@ public class GithubClient {
             }
             // 404가 아닌 다른 에러(401/403/5xx 등)는 그동안 어느 호출에서 났는지 로그가 안 남아서
             // 원인 추적이 안 됐음 - 경로/상태코드만 남김(토큰은 안 남김).
-            System.err.println("[github] getFileContentOrNull 실패: path=" + path + ", status=" + e.getStatusCode());
+            System.err.println("[github] getFileContentOrNull 실패: path=" + path + ", status=" + e.getStatusCode()
+                    + ", body=" + e.getResponseBodyAsString());
             throw translate(e);
         } catch (RestClientException e) {
             // 원인은 서버 로그로만 남긴다 (토큰은 여기 안 지나감 - 메시지엔 URL/이유만 담김).
@@ -191,7 +192,8 @@ public class GithubClient {
             if (e.getStatusCode().value() == HttpStatus.NOT_FOUND.value()) {
                 return List.of();
             }
-            System.err.println("[github] listDirectoryNamesOrEmpty 실패: path=" + path + ", status=" + e.getStatusCode());
+            System.err.println("[github] listDirectoryNamesOrEmpty 실패: path=" + path + ", status=" + e.getStatusCode()
+                    + ", body=" + e.getResponseBodyAsString());
             throw translate(e);
         } catch (RestClientException e) {
             System.err.println("[github] 연결 실패: " + e.getClass().getSimpleName() + " - " + e.getMessage());
@@ -266,6 +268,8 @@ public class GithubClient {
             treeEntries.add(entry);
         }
 
+        // 실패 시 정확히 어떤 base_tree/entry를 보냈는지 봐야 원인을 알 수 있어서 요청 내용 자체를 남김.
+        System.err.println("[github] git/trees 요청: base_tree=" + baseTreeSha + ", entries=" + treeEntries);
         JsonNode tree = postJson(token, "/repos/" + fullName + "/git/trees", Map.of(
                 "base_tree", baseTreeSha,
                 "tree", treeEntries
@@ -318,7 +322,8 @@ public class GithubClient {
                     .body(String.class);
             return mapper.readTree(body);
         } catch (RestClientResponseException e) {
-            System.err.println("[github] GET 실패: path=" + path + ", status=" + e.getStatusCode());
+            System.err.println("[github] GET 실패: path=" + path + ", status=" + e.getStatusCode()
+                    + ", body=" + e.getResponseBodyAsString());
             throw translate(e);
         } catch (RestClientException e) {
             // 원인은 서버 로그로만 남긴다 (토큰은 여기 안 지나감 - 메시지엔 URL/이유만 담김).
@@ -341,7 +346,8 @@ public class GithubClient {
                     .body(String.class);
             return mapper.readTree(body);
         } catch (RestClientResponseException e) {
-            System.err.println("[github] POST 실패: path=" + path + ", status=" + e.getStatusCode());
+            System.err.println("[github] POST 실패: path=" + path + ", status=" + e.getStatusCode()
+                    + ", body=" + e.getResponseBodyAsString());
             throw translate(e);
         } catch (RestClientException e) {
             // 원인은 서버 로그로만 남긴다 (토큰은 여기 안 지나감 - 메시지엔 URL/이유만 담김).
@@ -364,7 +370,8 @@ public class GithubClient {
                     .body(String.class);
             return mapper.readTree(body);
         } catch (RestClientResponseException e) {
-            System.err.println("[github] PATCH 실패: path=" + path + ", status=" + e.getStatusCode());
+            System.err.println("[github] PATCH 실패: path=" + path + ", status=" + e.getStatusCode()
+                    + ", body=" + e.getResponseBodyAsString());
             throw translate(e);
         } catch (RestClientException e) {
             // 원인은 서버 로그로만 남긴다 (토큰은 여기 안 지나감 - 메시지엔 URL/이유만 담김).
