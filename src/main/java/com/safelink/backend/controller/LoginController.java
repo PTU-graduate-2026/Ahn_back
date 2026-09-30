@@ -38,6 +38,20 @@ public class LoginController {
         return result;
     }
 
+    // 로그아웃: 서버(Redis)의 세션을 삭제한다.
+    // 세션 쿠키는 HttpOnly라 프론트 JS로는 지울 수 없으므로, 서버에서 세션을 없애야
+    // 브라우저에 쿠키가 남아 있어도 더 이상 로그인 상태로 인정되지 않는다
+    // (공용 PC에서 로그아웃 후 다음 사람이 이전 사용자 정보를 보는 것을 막음).
+    // 이미 세션이 만료된 경우에도 성공으로 응답한다 - 결과적으로 "로그아웃된 상태"는 같기 때문.
+    @PostMapping("/logout")
+    public ApiResponse logout(HttpServletRequest request) {
+        HttpSession session = request.getSession(false);
+        if (session != null) {
+            session.invalidate();
+        }
+        return new ApiResponse(true, "로그아웃되었습니다.");
+    }
+
     // 로그인/구글로그인이 성공하면 응답에 담긴 membSeq를 세션에 저장한다.
     // 이후 요청들은 클라이언트가 보내는 membSeq를 믿지 않고 이 세션값만 신뢰한다.
     @SuppressWarnings("unchecked")

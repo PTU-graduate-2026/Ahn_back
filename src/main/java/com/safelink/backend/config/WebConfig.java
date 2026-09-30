@@ -21,7 +21,9 @@ public class WebConfig implements WebMvcConfigurer {
                         "/api/auth/google",
                         "/api/find-id",
                         "/api/password-reset/**",
-                        "/api/csrf"
+                        "/api/csrf",
+                        // 세션이 이미 만료된 상태에서 로그아웃해도 401이 아니라 정상 응답을 주기 위해 제외
+                        "/api/logout"
                 );
     }
 }
