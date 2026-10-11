@@ -46,7 +46,11 @@ services:
         condition: service_healthy
     volumes:
       - grype_cache:/root/.cache/grype
+      # 업로드 원본(SbomFileService.uploadFile이 저장하는 위치). 볼륨이 없으면 컨테이너를 다시 만들 때마다
+      # 원본이 사라져서 수정 ZIP 다운로드/GitHub PR/주기적 재검사가 동작하지 않는다.
+      - sbom_uploads:/tmp/sbom-uploads
 
 volumes:
   mariadb_data:
   grype_cache:
+  sbom_uploads:
