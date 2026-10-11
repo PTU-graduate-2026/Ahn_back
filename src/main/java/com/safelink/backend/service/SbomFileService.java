@@ -971,14 +971,90 @@ public class SbomFileService {
                             || lowerName.endsWith(".yaml")
                             || lowerName.endsWith(".yml")
             ) {
-                saveComponents(filePath, fileSeq);
-                return runGrype(filePath, fileSeq);
+                return analyzeUploadedSbom(Path.of(filePath), fileSeq);
             }
 
             throw new IllegalArgumentException("지원하지 않는 파일 형식입니다: " + originalName);
         } catch (Exception e) {
             throw new RuntimeException("분석 실패: " + e.getMessage(), e);
         }
+    }
+
+    // 업로드된 SBOM 파일 분석.
+    // 구성요소 저장(saveComponents)은 CycloneDX JSON의 components 배열만 읽을 수 있으므로,
+    // SPDX(JSON/tag-value)나 CycloneDX XML 등은 먼저 Syft로 CycloneDX JSON으로 변환한 뒤
+    // 변환본으로 구성요소 저장과 Grype 스캔을 모두 수행한다.
+    // 변환이 불가능한 형식이면 구성요소 없이 원본으로 Grype 스캔만 시도한다(Grype도 못 읽으면 FAILED).
+    // YAML(.yaml/.yml)은 Syft/Grype가 못 읽으므로 먼저 같은 구조의 JSON으로 바꾼 뒤 위 흐름을 탄다.
+    private int analyzeUploadedSbom(Path original, Long fileSeq) throws IOException, InterruptedException {
+        if (!YamlSbomConverter.isYamlFile(original)) {
+            return analyzeSbomFile(original, fileSeq);
+        }
+
+        Path yamlAsJson;
+        try {
+            yamlAsJson = YamlSbomConverter.convertToJson(original);
+        } catch (IOException e) {
+            throw new IllegalArgumentException("YAML 파일을 읽을 수 없습니다: " + e.getMessage(), e);
+        }
+        try {
+            return analyzeSbomFile(yamlAsJson, fileSeq);
+        } finally {
+            Files.deleteIfExists(yamlAsJson);
+        }
+    }
+
+    private int analyzeSbomFile(Path original, Long fileSeq) throws IOException, InterruptedException {
+        if (isCycloneDxJson(original)) {
+            saveComponents(original.toString(), fileSeq);
+            return runGrype(original.toString(), fileSeq);
+        }
+
+        Path converted = convertToCycloneDxJson(original);
+        if (converted == null) {
+            System.err.println("[SBOM] CycloneDX JSON 변환 실패 - 구성요소 없이 취약점만 스캔: fileSeq=" + fileSeq);
+            return runGrype(original.toString(), fileSeq);
+        }
+
+        try {
+            saveComponents(converted.toString(), fileSeq);
+            return runGrype(converted.toString(), fileSeq);
+        } finally {
+            Files.deleteIfExists(converted);
+        }
+    }
+
+    // JSON으로 파싱되고 bomFormat이 "CycloneDX"이면 그대로 쓸 수 있는 CycloneDX JSON으로 본다.
+    private boolean isCycloneDxJson(Path sbomPath) {
+        try {
+            JsonNode root = new ObjectMapper().readTree(sbomPath.toFile());
+            return root != null && "CycloneDX".equalsIgnoreCase(root.path("bomFormat").asText(""));
+        } catch (IOException e) {
+            return false; // XML, YAML, SPDX tag-value 등 JSON이 아닌 형식
+        }
+    }
+
+    // `syft convert`로 SBOM을 CycloneDX JSON으로 변환한다. 실패하면 null.
+    private Path convertToCycloneDxJson(Path source) throws IOException, InterruptedException {
+        Path output = Files.createTempFile("sbom-converted-", ".json");
+        ProcessBuilder pb = new ProcessBuilder(
+                "/usr/local/bin/syft",
+                "convert",
+                source.toString(),
+                "-o",
+                "cyclonedx-json=" + output
+        );
+        pb.redirectErrorStream(true);
+        Process process = pb.start();
+        String log = readProcessOutput(process.getInputStream());
+        int exitCode = process.waitFor();
+
+        if (exitCode != 0 || Files.size(output) == 0) {
+            System.err.println("[SBOM] syft convert 실패(exit=" + exitCode + "): " + log);
+            Files.deleteIfExists(output);
+            return null;
+        }
+        return output;
     }
 
     private void unzipSafely(Path zipPath, Path targetDir) throws IOException {

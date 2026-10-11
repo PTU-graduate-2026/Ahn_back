@@ -43,6 +43,9 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-data-redis'
     implementation 'org.springframework.session:spring-session-data-redis'
 
+    // YAML SBOM → JSON 변환 (YamlSbomConverter). 버전은 Spring Boot가 관리
+    implementation 'com.fasterxml.jackson.dataformat:jackson-dataformat-yaml'
+
     // DB & Utils
     runtimeOnly 'org.mariadb.jdbc:mariadb-java-client'
     runtimeOnly 'com.mysql:mysql-connector-j'
