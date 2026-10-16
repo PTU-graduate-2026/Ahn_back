@@ -114,6 +114,65 @@ public class SbomFileService {
             ".gradle", "target", ".git", "__pycache__"
     );
 
+    // GitHub 저장소에서 내려받은 ZIP(zipball)으로 분석을 시작한다.
+    // 저장 위치/파일명 규칙/백그라운드 분석은 uploadFile과 완전히 같고, 출처(저장소·브랜치·커밋)만 추가로 기록한다.
+    // 파일명은 반드시 .zip으로 끝나야 한다 - analyzeFile과 listAutoFixTargetRelativePaths가 확장자로 ZIP을 판별함.
+    public ApiResponse startRepositoryAnalysis(
+            Long membSeq, byte[] zipBytes, String repoFullName, String branch, String commitSha, Long prevFileSeq
+    ) {
+        try {
+            Path uploadDir = Path.of("/tmp/sbom-uploads").toAbsolutePath().normalize();
+            Files.createDirectories(uploadDir);
+            Path target = uploadDir.resolve(UUID.randomUUID() + ".zip").normalize();
+            if (!target.startsWith(uploadDir)) {
+                return new ApiResponse(false, "잘못된 파일 경로입니다.");
+            }
+            Files.write(target, zipBytes);
+
+            String shortSha = commitSha.length() > 7 ? commitSha.substring(0, 7) : commitSha;
+            String displayName = sanitizeFilename(repoFullName.replace('/', '-') + "@" + shortSha + ".zip");
+
+            SbomFile sbomFile = new SbomFile();
+            sbomFile.setMembSeq(membSeq);
+            sbomFile.setFileNm(displayName);
+            sbomFile.setFilePath(target.toString());
+            sbomFile.setFileSize((long) zipBytes.length);
+            sbomFile.setStatus("ANALYZING");
+            sbomFile.setSourceType("GITHUB");
+            sbomFile.setRepoFullName(repoFullName);
+            sbomFile.setRepoBranch(branch);
+            sbomFile.setRepoCommitSha(commitSha);
+            sbomFile.setPrevFileSeq(prevFileSeq);
+            sbomFileRepository.save(sbomFile);
+
+            Long fileSeq = sbomFile.getFileSeq();
+            String filePath = target.toString();
+            CompletableFuture.runAsync(() -> analyzeFileInBackground(filePath, displayName, fileSeq));
+
+            Map<String, Object> data = new HashMap<>();
+            data.put("fileSeq", fileSeq);
+            data.put("fileName", displayName);
+            data.put("status", "ANALYZING");
+            data.put("repoFullName", repoFullName);
+            data.put("repoBranch", branch);
+            data.put("repoCommitSha", commitSha);
+            data.put("prevFileSeq", prevFileSeq);
+            return new ApiResponse(true, "저장소를 가져왔습니다. 분석은 백그라운드에서 진행 중입니다.", data);
+        } catch (Exception e) {
+            System.err.println("[REPO ANALYSIS START FAILED] " + e.getMessage());
+            return new ApiResponse(false, "저장소 분석을 시작하지 못했습니다.");
+        }
+    }
+
+    // 분석 기록의 출처 정보 (프론트가 "GitHub에서 가져온 분석인지", "PR을 어느 저장소로 만들지" 판단할 때 사용)
+    private void putSourceInfo(Map<String, Object> target, SbomFile file) {
+        target.put("sourceType", file.getSourceType() == null ? "UPLOAD" : file.getSourceType());
+        target.put("repoFullName", file.getRepoFullName());
+        target.put("repoBranch", file.getRepoBranch());
+        target.put("repoCommitSha", file.getRepoCommitSha());
+        target.put("prevFileSeq", file.getPrevFileSeq());
+    }
+
     public ApiResponse uploadFile(MultipartFile file, Long membSeq) {
         try {
             // 1. 저장할 폴더 경로 (절대 경로로 고정)
@@ -231,6 +290,19 @@ public class SbomFileService {
         data.put("uploadDate", file.getUploadDt());
         data.put("scanCount", scanResultRepository.findByFileSeq(fileSeq).size());
         data.put("componentCount", sbomComponentRepository.findByFileSeq(fileSeq).size());
+        putSourceInfo(data, file);
+
+        // "다시 분석" 기록이면 직전 분석의 취약점 수도 같이 내려서 수정 전/후를 바로 비교할 수 있게 한다.
+        // 직전 기록이 삭제됐거나 다른 회원 것이면(정상적으론 불가) 비교 정보를 넣지 않는다.
+        Long prevFileSeq = file.getPrevFileSeq();
+        if (prevFileSeq != null) {
+            sbomFileRepository.findById(prevFileSeq)
+                    .filter(prev -> prev.getMembSeq().equals(requesterMembSeq))
+                    .ifPresent(prev -> {
+                        data.put("prevScanCount", scanResultRepository.findByFileSeq(prevFileSeq).size());
+                        data.put("prevCommitSha", prev.getRepoCommitSha());
+                    });
+        }
 
         return new ApiResponse(true, "파일 분석 상태 조회 성공", data);
     }
@@ -267,6 +339,7 @@ public class SbomFileService {
             item.put("lowCount", countSeverity(results, "Low"));
             item.put("totalFindings", results.size());
             item.putAll(buildPolicySummary(results, components));
+            putSourceInfo(item, file);
 
             fileList.add(item);
         }

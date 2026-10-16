@@ -1,7 +1,9 @@
 package com.safelink.backend.controller;
 
 import com.safelink.backend.dto.ApiResponse;
+import com.safelink.backend.dto.GithubAnalyzeRequest;
 import com.safelink.backend.dto.GithubPrRequest;
+import com.safelink.backend.service.GithubAnalyzeService;
 import com.safelink.backend.service.GithubPrService;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
@@ -17,6 +19,9 @@ public class GithubPrController {
 
     @Autowired
     private GithubPrService githubPrService;
+
+    @Autowired
+    private GithubAnalyzeService githubAnalyzeService;
 
     // 세션에 로그인 시 저장해둔 membSeq를 꺼낸다. (/api/** 는 AuthInterceptor가 이미 로그인 여부를 검증)
     private Long requireMembSeq(HttpSession session) {
@@ -54,5 +59,35 @@ public class GithubPrController {
     ) {
         Long membSeq = requireMembSeq(session);
         return githubPrService.createPr(fileSeq, membSeq, githubToken, request.getRepoFullName());
+    }
+
+    @Operation(
+            summary = "GitHub 저장소 가져와서 분석",
+            description = "선택한 저장소의 기본 브랜치 최신 커밋을 내려받아 분석을 시작합니다. " +
+                    "분석 기록에 저장소·브랜치·커밋이 남아, 이후 PR은 이 저장소로만 만들어집니다."
+    )
+    @PostMapping("/github/analyze")
+    public ApiResponse analyzeGithubRepo(
+            @Parameter(description = "GitHub Personal Access Token") @RequestHeader("X-GitHub-Token") String githubToken,
+            @RequestBody GithubAnalyzeRequest request,
+            HttpSession session
+    ) {
+        Long membSeq = requireMembSeq(session);
+        return githubAnalyzeService.analyzeRepository(membSeq, githubToken, request.getRepoFullName());
+    }
+
+    @Operation(
+            summary = "GitHub 저장소 다시 분석",
+            description = "GitHub에서 가져온 분석 기록의 저장소를 현재 최신 커밋 기준으로 다시 분석합니다. " +
+                    "새 분석 기록이 만들어지고 기존 기록과 연결되어 수정 전/후를 비교할 수 있습니다."
+    )
+    @PostMapping("/files/{fileSeq}/github-reanalyze")
+    public ApiResponse reanalyzeGithubRepo(
+            @Parameter(description = "파일 번호") @PathVariable Long fileSeq,
+            @Parameter(description = "GitHub Personal Access Token") @RequestHeader("X-GitHub-Token") String githubToken,
+            HttpSession session
+    ) {
+        Long membSeq = requireMembSeq(session);
+        return githubAnalyzeService.reanalyze(membSeq, githubToken, fileSeq);
     }
 }
