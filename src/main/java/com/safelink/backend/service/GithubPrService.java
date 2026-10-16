@@ -70,6 +70,11 @@ public class GithubPrService {
         }
         String baseBranch = repo.getDefaultBranch();
 
+        // 2.5) 업로드 ZIP 안의 경로를 저장소 경로에 맞춘다.
+        // GitHub "Download ZIP"처럼 최상위 폴더(예: repo-main/)가 한 겹 더 있는 ZIP이면
+        // ZIP 기준 경로(repo-main/package.json)가 저장소엔 없으므로, 공통 최상위 폴더를 벗겨가며 맞춰본다.
+        candidatePaths = alignPathsToRepo(token, repoFullName, baseBranch, candidatePaths);
+
         // 3) 기본 브랜치 최신 커밋 기준으로 새 브랜치 생성
         String baseSha = githubClient.getBranchHeadSha(token, repoFullName, baseBranch);
         String newBranch = "zcs-fix/" + fileSeq + "-" + System.currentTimeMillis();
@@ -143,6 +148,53 @@ public class GithubPrService {
             githubClient.deleteBranchQuietly(token, repoFullName, newBranch);
             throw new GithubApiException("PR 생성 중 오류가 발생했습니다: " + e.getMessage());
         }
+    }
+
+    // candidatePaths 중 하나라도 저장소에 그대로 있으면 원래 경로를 쓰고,
+    // 없으면 모든 경로가 공유하는 최상위 폴더를 한 단계씩 벗겨서 저장소에 있는 경로를 찾는다.
+    // 끝까지 못 찾으면 원래 경로를 돌려준다 (이후 "자동 수정 가능한 파일을 찾지 못했습니다"로 처리됨).
+    private List<String> alignPathsToRepo(
+            String token, String repoFullName, String ref, List<String> candidatePaths) {
+        List<String> current = candidatePaths;
+        while (!current.isEmpty()) {
+            if (anyPathExists(token, repoFullName, ref, current)) {
+                return current;
+            }
+            String firstSegment = commonFirstSegment(current);
+            if (firstSegment == null) {
+                break;
+            }
+            int prefixLength = firstSegment.length() + 1;
+            current = current.stream().map(p -> p.substring(prefixLength)).toList();
+        }
+        return candidatePaths;
+    }
+
+    private boolean anyPathExists(String token, String repoFullName, String ref, List<String> paths) {
+        for (String path : paths) {
+            if (githubClient.getFileContentOrNull(token, repoFullName, path, ref) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 모든 경로가 같은 최상위 폴더 아래에 있으면 그 폴더 이름, 아니면 null
+    private String commonFirstSegment(List<String> paths) {
+        String first = null;
+        for (String path : paths) {
+            int slash = path.indexOf('/');
+            if (slash <= 0) {
+                return null;
+            }
+            String segment = path.substring(0, slash);
+            if (first == null) {
+                first = segment;
+            } else if (!first.equals(segment)) {
+                return null;
+            }
+        }
+        return first;
     }
 
     private void requireToken(String token) {
