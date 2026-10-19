@@ -1,0 +1,112 @@
+name: Deploy Backend
+
+on:
+  push:
+    branches:
+      - gwangyeon7
+      - dev
+      - main
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: 코드 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Java 17 설정
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+          cache: 'gradle'
+
+      - name: Gradle 빌드
+        run: ./gradlew clean build -x test
+
+      - name: JAR 파일 확인
+        id: find-artifact
+        run: |
+          ARTIFACT=$(find build/libs -name "*.jar" -not -name "*plain*" | head -n 1)
+          if [ -z "$ARTIFACT" ]; then
+            ARTIFACT=$(find build/libs -name "*.war" | head -n 1)
+          fi
+          if [ -z "$ARTIFACT" ]; then
+            echo "❌ 빌드 산출물을 찾을 수 없음"
+            exit 1
+          fi
+          echo "artifact=$ARTIFACT" >> $GITHUB_OUTPUT
+          echo "파일: $ARTIFACT"
+
+      - name: SSH 키 설정
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/safelink-key.pem
+          chmod 600 ~/.ssh/safelink-key.pem
+
+      - name: 백엔드 EC2 배포
+        run: |
+          BUILD_NUM="${{ github.run_number }}"
+          ARTIFACT="${{ steps.find-artifact.outputs.artifact }}"
+          BE_HOST="${{ secrets.BE_EC2_HOST }}"
+          SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
+
+          $SSH ubuntu@$BE_HOST "mkdir -p /home/ubuntu/releases/$BUILD_NUM"
+
+          rsync -az -e "ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no" \
+            "$ARTIFACT" \
+            "ubuntu@$BE_HOST:/home/ubuntu/releases/$BUILD_NUM/app.jar"
+
+          $SSH ubuntu@$BE_HOST "
+            set -e
+            [ -f /home/ubuntu/app.jar ] && cp /home/ubuntu/app.jar /home/ubuntu/app.jar.backup || true
+            sudo systemctl stop safelink || true
+            cp /home/ubuntu/releases/$BUILD_NUM/app.jar /home/ubuntu/app.jar
+            sudo systemctl start safelink
+            cd /home/ubuntu/releases && ls -1d */ 2>/dev/null | sort -n | head -n -5 | xargs -r rm -rf
+            echo '✅ 배포 완료'
+          "
+
+      - name: 헬스체크
+        run: |
+          BE_HOST="${{ secrets.BE_EC2_HOST }}"
+          SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
+          $SSH ubuntu@$BE_HOST "
+            echo '⏳ 30초 대기 (Spring Boot 기동)...'
+            sleep 30
+            echo '⏳ 헬스체크 (최대 90초)...'
+            for i in \$(seq 1 18); do
+              HTTP_CODE=\$(curl -s --max-time 5 -o /dev/null -w '%{http_code}' http://localhost:18080/ 2>/dev/null || echo '000')
+              if systemctl is-active --quiet safelink && [ \"\$HTTP_CODE\" != '000' ]; then
+                echo '✅ 헬스체크 통과 (HTTP '\$HTTP_CODE')'
+                exit 0
+              fi
+              echo \"  \${i}/18 — HTTP \$HTTP_CODE, 5초 후 재시도...\"
+              sleep 5
+            done
+            echo '❌ 헬스체크 실패 (총 2분 초과)'
+            exit 1
+          "
+
+      - name: 롤백 (헬스체크 실패 시)
+        if: failure()
+        run: |
+          BE_HOST="${{ secrets.BE_EC2_HOST }}"
+          SSH="ssh -i ~/.ssh/safelink-key.pem -o StrictHostKeyChecking=no"
+
+          $SSH ubuntu@$BE_HOST "
+            echo '⏪ 롤백 시작...'
+            if [ -f /home/ubuntu/app.jar.backup ]; then
+              sudo systemctl stop safelink || true
+              cp /home/ubuntu/app.jar.backup /home/ubuntu/app.jar
+              sudo systemctl start safelink
+              echo '✅ 롤백 완료'
+            else
+              echo '⚠️ 백업 없음 — 롤백 불가'
+            fi
+          "
+
+      - name: SSH 키 정리
+        if: always()
+        run: rm -f ~/.ssh/safelink-key.pem

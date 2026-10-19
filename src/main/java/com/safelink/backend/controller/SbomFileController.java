@@ -4,6 +4,7 @@ import com.safelink.backend.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import com.safelink.backend.service.SbomFileDeleteService;
 import com.safelink.backend.service.SbomFileService;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +24,9 @@ public class SbomFileController {
 
     @Autowired
     private SbomFileService sbomFileService;
+
+    @Autowired
+    private SbomFileDeleteService sbomFileDeleteService;
 
     // 세션에 로그인 시 저장해둔 membSeq를 꺼낸다.
     // /api/** 요청은 AuthInterceptor가 이미 세션 존재를 검증했으므로 여기선 null이 아니어야 정상이다.
@@ -46,6 +50,12 @@ public class SbomFileController {
     @GetMapping("/files")
     public ApiResponse getFiles(HttpSession session) {
         return sbomFileService.getFiles(requireMembSeq(session));
+    }
+
+    @Operation(summary = "분석 기록 삭제", description = "본인 파일의 취약점 결과, 구성요소, 파일 정보와 업로드 원본을 삭제합니다. 분석 중인 파일은 삭제할 수 없습니다.")
+    @DeleteMapping("/files/{fileSeq}")
+    public ApiResponse deleteFile(@Parameter(description = "파일 번호") @PathVariable Long fileSeq, HttpSession session) {
+        return sbomFileDeleteService.deleteFile(fileSeq, requireMembSeq(session));
     }
 
     @Operation(summary = "대시보드 요약 조회", description = "전체 분석 수, 구성요소 수, 취약점 분포, 최근 분석과 위험 파일 TOP 목록을 조회합니다.")

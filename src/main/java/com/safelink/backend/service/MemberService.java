@@ -71,33 +71,47 @@ public class MemberService {
         return new ApiResponse(true, member.getMembNm() + "님, 회원가입 성공!");
     }
 
-    @Transactional
-    public ApiResponse googleLogin(String idToken) {
+    // Google ID 토큰 검증 결과. 성공이면 tokenInfo가, 실패면 error(사용자에게 보여줄 응답)가 채워진다.
+    // 구글 로그인과 회원 탈퇴 본인확인이 같은 검증을 쓰도록 분리했다.
+    private record GoogleVerification(Map<String, String> tokenInfo, ApiResponse error) {
+    }
+
+    private GoogleVerification verifyGoogleToken(String idToken) {
         if (idToken == null || idToken.isBlank()) {
-            return new ApiResponse(false, "Google 토큰이 없습니다.");
+            return new GoogleVerification(null, new ApiResponse(false, "Google 토큰이 없습니다."));
         }
         if (googleClientId == null || googleClientId.isBlank()) {
             // 검증 기준(aud)이 없으면 어떤 토큰이든 통과시키게 되므로 fail-closed.
-            return new ApiResponse(false, "서버에 Google 클라이언트 ID가 설정되지 않았습니다.");
+            return new GoogleVerification(null, new ApiResponse(false, "서버에 Google 클라이언트 ID가 설정되지 않았습니다."));
         }
 
+        Map<String, String> tokenInfo;
         try {
-            Map<String, String> tokenInfo;
-            try {
-                RestTemplate restTemplate = new RestTemplate();
-                String url = "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken;
-                @SuppressWarnings("unchecked")
-                Map<String, String> info = restTemplate.getForObject(url, Map.class);
-                tokenInfo = info;
-            } catch (Exception e) {
-                // tokeninfo는 서명 불일치/만료 토큰에 대해 4xx를 반환한다 → 여기로 온다.
-                return new ApiResponse(false, "유효하지 않은 Google 토큰입니다.");
-            }
+            RestTemplate restTemplate = new RestTemplate();
+            String url = "https://oauth2.googleapis.com/tokeninfo?id_token=" + idToken;
+            @SuppressWarnings("unchecked")
+            Map<String, String> info = restTemplate.getForObject(url, Map.class);
+            tokenInfo = info;
+        } catch (Exception e) {
+            // tokeninfo는 서명 불일치/만료 토큰에 대해 4xx를 반환한다 → 여기로 온다.
+            return new GoogleVerification(null, new ApiResponse(false, "유효하지 않은 Google 토큰입니다."));
+        }
 
-            ApiResponse invalidReason = validateGoogleTokenInfo(tokenInfo);
-            if (invalidReason != null) {
-                return invalidReason;
+        ApiResponse invalidReason = validateGoogleTokenInfo(tokenInfo);
+        if (invalidReason != null) {
+            return new GoogleVerification(null, invalidReason);
+        }
+        return new GoogleVerification(tokenInfo, null);
+    }
+
+    @Transactional
+    public ApiResponse googleLogin(String idToken) {
+        try {
+            GoogleVerification verification = verifyGoogleToken(idToken);
+            if (verification.error() != null) {
+                return verification.error();
             }
+            Map<String, String> tokenInfo = verification.tokenInfo();
 
             String verifiedEmail = tokenInfo.get("email");
             String name = tokenInfo.getOrDefault("name", verifiedEmail.split("@")[0]);
@@ -208,6 +222,20 @@ public class MemberService {
         if (member == null) {
             return new ApiResponse(false, "존재하지 않는 아이디입니다.");
         }
+        ApiResponse passwordFailure = checkPasswordWithLock(member, rawPwd);
+        if (passwordFailure != null) {
+            return passwordFailure;
+        }
+        Map<String, Object> data = new HashMap<>();
+        data.put("membSeq", member.getMembSeq());
+        data.put("membId", member.getMembId());
+        data.put("membNm", member.getMembNm());
+        return new ApiResponse(true, member.getMembNm() + "님, 로그인 성공!", data);
+    }
+
+    // 비밀번호 확인 + 5회 실패 시 10분 잠금. 맞으면 null, 틀리거나 잠겨 있으면 실패 응답.
+    // 로그인과 회원 탈퇴 본인확인이 같이 써서, 탈퇴 API로 비밀번호를 무제한 대입하는 우회로가 없게 한다.
+    private ApiResponse checkPasswordWithLock(Member member, String rawPwd) {
         if ("2".equals(member.getStatCd())) {
             LocalDateTime lockTime = member.getLockDt();
             if (lockTime != null && lockTime.plusMinutes(10).isAfter(LocalDateTime.now())) {
@@ -224,22 +252,39 @@ public class MemberService {
             member.setStatCd("1");
             member.setLockDt(null);
             memberRepository.save(member);
-            Map<String, Object> data = new HashMap<>();
-            data.put("membSeq", member.getMembSeq());
-            data.put("membId", member.getMembId());
-            data.put("membNm", member.getMembNm());
-            return new ApiResponse(true, member.getMembNm() + "님, 로그인 성공!", data);
-        } else {
-            int failCount = member.getLgnFa() + 1;
-            member.setLgnFa(failCount);
-            if (failCount >= 5) {
-                member.setStatCd("2");
-                member.setLockDt(LocalDateTime.now());
-                memberRepository.save(member);
-                return new ApiResponse(false, "5회 실패로 계정이 10분간 잠깁니다.");
-            }
-            memberRepository.save(member);
-            return new ApiResponse(false, "비밀번호가 틀렸습니다. (실패 횟수: " + failCount + ")");
+            return null;
         }
+        int failCount = member.getLgnFa() + 1;
+        member.setLgnFa(failCount);
+        if (failCount >= 5) {
+            member.setStatCd("2");
+            member.setLockDt(LocalDateTime.now());
+            memberRepository.save(member);
+            return new ApiResponse(false, "5회 실패로 계정이 10분간 잠깁니다.");
+        }
+        memberRepository.save(member);
+        return new ApiResponse(false, "비밀번호가 틀렸습니다. (실패 횟수: " + failCount + ")");
+    }
+
+    // 회원 탈퇴 전 본인확인. 비밀번호 또는 Google 로그인(구글로 가입한 계정은 비밀번호가 없음) 중 하나로 확인한다.
+    // 확인되면 null, 아니면 실패 응답.
+    @Transactional
+    public ApiResponse verifyIdentityForWithdraw(Member member, String rawPwd, String googleIdToken) {
+        if (rawPwd != null && !rawPwd.isBlank()) {
+            return checkPasswordWithLock(member, rawPwd);
+        }
+        if (googleIdToken != null && !googleIdToken.isBlank()) {
+            GoogleVerification verification = verifyGoogleToken(googleIdToken);
+            if (verification.error() != null) {
+                return verification.error();
+            }
+            // 구글이 확인해 준 이메일이 이 계정의 이메일과 같아야 본인으로 인정한다.
+            String verifiedEmail = verification.tokenInfo().get("email");
+            if (member.getMembEmail() == null || !member.getMembEmail().equalsIgnoreCase(verifiedEmail)) {
+                return new ApiResponse(false, "이 계정에 등록된 이메일의 Google 계정으로 확인해주세요.");
+            }
+            return null;
+        }
+        return new ApiResponse(false, "비밀번호를 입력하거나 Google 계정으로 본인확인을 해주세요.");
     }
 }

@@ -13,7 +13,12 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestClientResponseException;
 
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.URI;
 import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
@@ -299,6 +304,89 @@ public class GithubClient {
                 "base", base
         ));
         return new PullRequestResult(pr.path("html_url").asText(""), pr.path("number").asInt(0));
+    }
+
+    // ===== 저장소 코드 내려받기 (GitHub 저장소 직접 분석용) =====
+
+    // 저장소를 특정 커밋(ref) 기준 ZIP으로 내려받는다.
+    // GitHub는 /zipball 요청에 302로 codeload.github.com의 임시 URL을 돌려주는데,
+    // 그 URL 자체에 1회용 접근 토큰이 들어 있으므로 두 번째 요청에는 우리 PAT를 붙이지 않는다
+    // (다른 호스트로 PAT가 흘러가지 않게 리다이렉트를 자동으로 따라가지 않고 직접 처리).
+    // 압축 안에는 "owner-repo-sha7/" 최상위 폴더가 한 겹 있다 - PR 경로 맞추기는 GithubPrService가 처리.
+    public byte[] downloadZipball(String token, String fullName, String ref, long maxBytes) {
+        HttpClient noRedirectClient = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(10))
+                .followRedirects(HttpClient.Redirect.NEVER)
+                .build();
+        try {
+            HttpRequest apiRequest = HttpRequest.newBuilder()
+                    .uri(URI.create(API_BASE + "/repos/" + fullName + "/zipball/" + ref))
+                    .timeout(Duration.ofSeconds(30))
+                    .header(HttpHeaders.AUTHORIZATION, "Bearer " + token)
+                    .header(HttpHeaders.ACCEPT, "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
+                    .GET()
+                    .build();
+            HttpResponse<InputStream> apiResponse =
+                    noRedirectClient.send(apiRequest, HttpResponse.BodyHandlers.ofInputStream());
+            int status = apiResponse.statusCode();
+
+            if (status == 200) {
+                return readLimited(apiResponse.body(), maxBytes);
+            }
+            apiResponse.body().close();
+            if (status == 301 || status == 302 || status == 307) {
+                String location = apiResponse.headers().firstValue("location")
+                        .orElseThrow(() -> new GithubApiException("저장소 압축 파일 주소를 받지 못했습니다."));
+                HttpRequest downloadRequest = HttpRequest.newBuilder()
+                        .uri(URI.create(location))
+                        .timeout(Duration.ofSeconds(120))
+                        .GET()
+                        .build();
+                HttpResponse<InputStream> downloadResponse =
+                        noRedirectClient.send(downloadRequest, HttpResponse.BodyHandlers.ofInputStream());
+                if (downloadResponse.statusCode() != 200) {
+                    downloadResponse.body().close();
+                    System.err.println("[github] zipball 다운로드 실패: status=" + downloadResponse.statusCode());
+                    throw new GithubApiException("저장소 코드를 내려받지 못했습니다. 잠시 후 다시 시도해주세요.");
+                }
+                return readLimited(downloadResponse.body(), maxBytes);
+            }
+
+            System.err.println("[github] zipball 요청 실패: repo=" + fullName + ", status=" + status);
+            if (status == 401) {
+                throw new GithubApiException("GitHub 토큰이 유효하지 않습니다. 토큰을 다시 확인해주세요.");
+            }
+            if (status == 403 || status == 404) {
+                throw new GithubApiException("저장소를 찾을 수 없거나 이 토큰으로 접근할 수 없습니다.");
+            }
+            throw new GithubApiException("저장소 코드를 내려받지 못했습니다. (status " + status + ")");
+        } catch (GithubApiException e) {
+            throw e;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new GithubApiException("저장소 코드 다운로드가 중단되었습니다.");
+        } catch (Exception e) {
+            System.err.println("[github] zipball 처리 실패: " + e.getClass().getSimpleName() + " - " + e.getMessage());
+            throw new GithubApiException("저장소 코드를 내려받지 못했습니다.");
+        }
+    }
+
+    private byte[] readLimited(InputStream in, long maxBytes) throws java.io.IOException {
+        try (InputStream input = in; ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[8192];
+            long total = 0;
+            int read;
+            while ((read = input.read(buffer)) != -1) {
+                total += read;
+                if (total > maxBytes) {
+                    throw new GithubApiException(
+                            "저장소 크기가 너무 큽니다. (최대 " + (maxBytes / (1024 * 1024)) + "MB)");
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toByteArray();
+        }
     }
 
     // ===== 내부 HTTP 헬퍼 =====

@@ -7,6 +7,7 @@ import com.safelink.backend.Repository.ScanResultRepository;
 import com.safelink.backend.dto.ApiResponse;
 import com.safelink.backend.dto.FixedPackageInfo;
 import com.safelink.backend.dto.GithubRepoDto;
+import com.safelink.backend.entity.SbomFile;
 import com.safelink.backend.entity.ScanResult;
 import com.safelink.backend.exception.GithubApiException;
 import com.safelink.backend.service.fix.DependencyFixPatcher;
@@ -50,12 +51,25 @@ public class GithubPrService {
 
     public ApiResponse createPr(Long fileSeq, Long membSeq, String token, String repoFullName) {
         requireToken(token);
+
+        // 1) 소유권 확인 + fix 대상 계산 (ZIP 다운로드와 완전히 동일한 계산 로직 재사용)
+        SbomFile sbomFile = sbomFileService.requireOwnedFile(fileSeq, membSeq);
+
+        // GitHub 저장소에서 가져온 분석이면 PR 대상은 항상 그 저장소로 고정한다.
+        // (다른 프로젝트의 수정안이 엉뚱한 저장소에 들어가 버전을 덮어쓰는 사고 방지)
+        boolean fromGithub = "GITHUB".equals(sbomFile.getSourceType()) && sbomFile.getRepoFullName() != null;
+        if (fromGithub) {
+            if (repoFullName != null && !repoFullName.isBlank()
+                    && !repoFullName.equalsIgnoreCase(sbomFile.getRepoFullName())) {
+                throw new GithubApiException("이 분석은 " + sbomFile.getRepoFullName()
+                        + " 저장소에서 가져온 것이라 다른 저장소에는 PR을 만들 수 없습니다.");
+            }
+            repoFullName = sbomFile.getRepoFullName();
+        }
         if (repoFullName == null || repoFullName.isBlank()) {
             throw new GithubApiException("저장소를 선택해주세요.");
         }
 
-        // 1) 소유권 확인 + fix 대상 계산 (ZIP 다운로드와 완전히 동일한 계산 로직 재사용)
-        sbomFileService.requireOwnedFile(fileSeq, membSeq);
         Map<String, String> npmFixVersions = sbomFileService.getBestFixVersions(fileSeq, Set.of("npm"));
         Map<String, String> javaFixVersions = sbomFileService.getBestFixVersions(fileSeq, Set.of("java", "java-archive"));
         if (npmFixVersions.isEmpty() && javaFixVersions.isEmpty()) {
@@ -68,10 +82,23 @@ public class GithubPrService {
         if (!repo.isCanPush()) {
             throw new GithubApiException("이 저장소에 push 권한이 없는 토큰입니다.");
         }
-        String baseBranch = repo.getDefaultBranch();
+        String baseBranch = fromGithub && sbomFile.getRepoBranch() != null
+                ? sbomFile.getRepoBranch()
+                : repo.getDefaultBranch();
+
+        // 2.5) 업로드 ZIP 안의 경로를 저장소 경로에 맞춘다.
+        // GitHub "Download ZIP"처럼 최상위 폴더(예: repo-main/)가 한 겹 더 있는 ZIP이면
+        // ZIP 기준 경로(repo-main/package.json)가 저장소엔 없으므로, 공통 최상위 폴더를 벗겨가며 맞춰본다.
+        candidatePaths = alignPathsToRepo(token, repoFullName, baseBranch, candidatePaths);
 
         // 3) 기본 브랜치 최신 커밋 기준으로 새 브랜치 생성
         String baseSha = githubClient.getBranchHeadSha(token, repoFullName, baseBranch);
+
+        // 분석한 뒤에 저장소에 새 커밋이 올라왔으면, 지금 저장소 내용과 분석 결과가 다를 수 있다.
+        // 이 상태로 PR을 만들면 이미 바뀐 버전을 다시 덮어쓸 수 있으므로 "다시 분석"을 먼저 하게 한다.
+        if (fromGithub && sbomFile.getRepoCommitSha() != null && !sbomFile.getRepoCommitSha().equals(baseSha)) {
+            throw new GithubApiException("분석한 이후 저장소에 새 커밋이 있습니다. '다시 분석'을 한 뒤 PR을 만들어주세요.");
+        }
         String newBranch = "zcs-fix/" + fileSeq + "-" + System.currentTimeMillis();
         githubClient.createBranch(token, repoFullName, newBranch, baseSha);
 
@@ -143,6 +170,53 @@ public class GithubPrService {
             githubClient.deleteBranchQuietly(token, repoFullName, newBranch);
             throw new GithubApiException("PR 생성 중 오류가 발생했습니다: " + e.getMessage());
         }
+    }
+
+    // candidatePaths 중 하나라도 저장소에 그대로 있으면 원래 경로를 쓰고,
+    // 없으면 모든 경로가 공유하는 최상위 폴더를 한 단계씩 벗겨서 저장소에 있는 경로를 찾는다.
+    // 끝까지 못 찾으면 원래 경로를 돌려준다 (이후 "자동 수정 가능한 파일을 찾지 못했습니다"로 처리됨).
+    private List<String> alignPathsToRepo(
+            String token, String repoFullName, String ref, List<String> candidatePaths) {
+        List<String> current = candidatePaths;
+        while (!current.isEmpty()) {
+            if (anyPathExists(token, repoFullName, ref, current)) {
+                return current;
+            }
+            String firstSegment = commonFirstSegment(current);
+            if (firstSegment == null) {
+                break;
+            }
+            int prefixLength = firstSegment.length() + 1;
+            current = current.stream().map(p -> p.substring(prefixLength)).toList();
+        }
+        return candidatePaths;
+    }
+
+    private boolean anyPathExists(String token, String repoFullName, String ref, List<String> paths) {
+        for (String path : paths) {
+            if (githubClient.getFileContentOrNull(token, repoFullName, path, ref) != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 모든 경로가 같은 최상위 폴더 아래에 있으면 그 폴더 이름, 아니면 null
+    private String commonFirstSegment(List<String> paths) {
+        String first = null;
+        for (String path : paths) {
+            int slash = path.indexOf('/');
+            if (slash <= 0) {
+                return null;
+            }
+            String segment = path.substring(0, slash);
+            if (first == null) {
+                first = segment;
+            } else if (!first.equals(segment)) {
+                return null;
+            }
+        }
+        return first;
     }
 
     private void requireToken(String token) {

@@ -9,7 +9,9 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.security.crypto.password.PasswordEncoder;
 
+import java.time.LocalDateTime;
 import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -21,8 +23,64 @@ class MemberServiceTest {
     @Mock
     private MemberRepository memberRepository;
 
+    @Mock
+    private PasswordEncoder passwordEncoder;
+
     @InjectMocks
     private MemberService memberService;
+
+    @Test
+    @DisplayName("탈퇴 본인확인: 비밀번호가 틀리면 실패하고 로그인 실패 횟수가 올라간다")
+    void verifyIdentityForWithdraw_비밀번호_틀림() {
+        Member member = new Member();
+        member.setMembPwd("encoded");
+        member.setSalt("salt1234");
+        member.setLgnFa(0);
+        member.setStatCd("1");
+        when(passwordEncoder.matches("wrongsalt1234", "encoded")).thenReturn(false);
+
+        ApiResponse result = memberService.verifyIdentityForWithdraw(member, "wrong", null);
+
+        assertThat(result).isNotNull();
+        assertThat(result.isSuccess()).isFalse();
+        assertThat(member.getLgnFa()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("탈퇴 본인확인: 비밀번호가 맞으면 통과(null)")
+    void verifyIdentityForWithdraw_비밀번호_맞음() {
+        Member member = new Member();
+        member.setMembPwd("encoded");
+        member.setSalt("salt1234");
+        member.setLgnFa(2);
+        member.setStatCd("1");
+        when(passwordEncoder.matches("password123salt1234", "encoded")).thenReturn(true);
+
+        assertThat(memberService.verifyIdentityForWithdraw(member, "password123", null)).isNull();
+        assertThat(member.getLgnFa()).isZero();
+    }
+
+    @Test
+    @DisplayName("탈퇴 본인확인: 잠긴 계정은 비밀번호가 맞아도 거부")
+    void verifyIdentityForWithdraw_잠긴계정() {
+        Member member = new Member();
+        member.setStatCd("2");
+        member.setLockDt(LocalDateTime.now());
+
+        ApiResponse result = memberService.verifyIdentityForWithdraw(member, "password123", null);
+
+        assertThat(result).isNotNull();
+        assertThat(result.getMessage()).contains("잠겨");
+    }
+
+    @Test
+    @DisplayName("탈퇴 본인확인: 비밀번호도 구글 토큰도 없으면 거부")
+    void verifyIdentityForWithdraw_확인수단_없음() {
+        ApiResponse result = memberService.verifyIdentityForWithdraw(new Member(), null, null);
+
+        assertThat(result).isNotNull();
+        assertThat(result.isSuccess()).isFalse();
+    }
 
     @Test
     @DisplayName("이름과 이메일이 일치하면 아이디를 반환한다")
