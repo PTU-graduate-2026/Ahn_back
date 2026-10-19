@@ -92,6 +92,10 @@ app.post("/verify", upload.single("file"), async (req, res) => {
   const workDir = path.join(os.tmpdir(), "zcs-verify", jobId);
   const extractDir = path.join(workDir, "project");
 
+  // 요청이 실제로 도착했는지 자체를 확인할 방법이 없어서(성공 시 로그가 하나도 안 남음)
+  // 디버깅하다 막힌 적이 있음 - 요청 수신/완료 시점에 항상 로그를 남기도록 추가.
+  console.log(`[verify][${jobId}] 요청 수신: type=${type}, file=${req.file.originalname}, size=${req.file.size}bytes`);
+
   try {
     fs.mkdirSync(extractDir, { recursive: true });
 
@@ -99,6 +103,7 @@ app.post("/verify", upload.single("file"), async (req, res) => {
     zip.extractAllTo(extractDir, true);
 
     const result = await runVerification(type, javaVersion, extractDir, jobId);
+    console.log(`[verify][${jobId}] 완료: success=${result.success}, exitCode=${result.exitCode}, timedOut=${result.timedOut}`);
     res.json(result);
   } catch (err) {
     console.error(`[verify][${jobId}] 처리 실패:`, err);
@@ -115,7 +120,9 @@ function runVerification(type, javaVersion, extractDir, jobId) {
       "run",
       "--rm",
       "--name", containerName,
-      "--memory", type === "java" ? "1g" : "512m",
+      // 512m는 실제 프로젝트(수백 개 컴포넌트) npm install 시 OOM으로 죽는 걸 확인해서 올림.
+      // 워커 EC2가 t3.micro(RAM 1GB)라 스왑 2GB를 추가로 잡아준 뒤에만 의미 있음 - README 참고.
+      "--memory", type === "java" ? "1g" : "1536m",
       "--cpus", "1",
       "--add-host", "host.docker.internal:host-gateway",
       "-e", `HTTPS_PROXY=${PROXY_URL}`,
@@ -128,7 +135,10 @@ function runVerification(type, javaVersion, extractDir, jobId) {
     let image, cmd;
     if (type === "npm") {
       image = "node:20-alpine";
-      cmd = "npm install --no-audit --no-fund && npm run build --if-present";
+      // npm run build는 일부러 뺐음 - 우리가 확인하려는 건 "이 버전 조합으로 설치가 되는가"이지
+      // "전체 프로덕션 빌드가 완성되는가"가 아님. build는 환경변수/타입에러 등 버전 문제와
+      // 무관한 이유로도 실패해서 검증 시간만 길어지고(대형 프로젝트는 수십 초~분 단위) 오탐 위험도 있었음.
+      cmd = "npm install --no-audit --no-fund";
     } else {
       image = resolveJavaImage(javaVersion);
       const proxyProps =

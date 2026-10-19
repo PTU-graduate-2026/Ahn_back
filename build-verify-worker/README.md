@@ -41,6 +41,14 @@ sudo apt install -y nodejs
 
 # Squid 설치 (아웃바운드 화이트리스트 프록시)
 sudo apt install -y squid
+
+# 스왑 2GB 추가 (t3.micro는 RAM 1GB뿐이라 실제 프로젝트 npm install 시 OOM으로 죽음 - 실측 확인됨)
+sudo fallocate -l 2G /swapfile
+sudo chmod 600 /swapfile
+sudo mkswap /swapfile
+sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
+free -h   # Swap: 2.0Gi 로 잡혔는지 확인
 ```
 
 ## 3. Squid 설정 적용
