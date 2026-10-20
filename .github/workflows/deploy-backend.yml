@@ -3,9 +3,8 @@ name: Deploy Backend
 on:
   push:
     branches:
-      - gwangyeon7
-      - dev
       - main
+  workflow_dispatch:
 
 jobs:
   build-and-deploy:
