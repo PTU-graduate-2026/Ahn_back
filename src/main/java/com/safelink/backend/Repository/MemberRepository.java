@@ -10,6 +10,7 @@ import java.util.Optional;
 public interface MemberRepository extends JpaRepository<Member, String> {
     Optional<Member> findByMembId(String membId);
     Optional<Member> findFirstByMembEmail(String membEmail); // 추가
+    boolean existsByMembEmailIgnoreCase(String membEmail); // 회원가입 시 이메일 중복 검사 (대소문자 무시)
     Optional<Member> findFirstByMembEmailOrderByMembSeqDesc(String membEmail);
     Optional<Member> findFirstByMembNmAndMembEmail(String membNm, String membEmail);
     Optional<Member> findByMembSeq(Long membSeq);

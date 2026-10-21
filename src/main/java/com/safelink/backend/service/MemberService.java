@@ -54,6 +54,12 @@ public class MemberService {
             return new ApiResponse(false, "이미 존재하는 아이디입니다.");
         }
 
+        // 같은 이메일로 여러 계정이 생기면 아이디 찾기/비밀번호 재설정이 어느 계정을 가리키는지 모호해진다.
+        // (DB에는 MEMB_EMAIL 유일 제약이 없고 기존 중복 데이터가 있어, 우선 가입 단계에서만 코드로 막는다.)
+        if (memberRepository.existsByMembEmailIgnoreCase(membEmail)) {
+            return new ApiResponse(false, "이미 사용 중인 이메일입니다.");
+        }
+
         // 서버에서 새 엔티티를 직접 생성한다. 클라이언트가 보낸 값 중 신뢰하는 건 위 4개뿐이고,
         // membSeq/salt/membPwd/lgnFa/statCd/lockDt 등은 절대 클라이언트 입력을 반영하지 않는다.
         String salt = UUID.randomUUID().toString().substring(0, 8);

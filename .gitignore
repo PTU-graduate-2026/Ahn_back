@@ -46,3 +46,6 @@ out/
 
 safelink-key.pem
 *.pem
+
+# 개인 학습 노트는 저장소에 올리지 않는다
+LEARNING_NOTES.md
