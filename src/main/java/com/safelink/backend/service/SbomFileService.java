@@ -186,9 +186,17 @@ public class SbomFileService {
             //    업로드 폴더 밖에 임의 파일을 쓰는 게 가능했다.
             String originalName = sanitizeFilename(file.getOriginalFilename());
 
-            // 3. 확장자 화이트리스트 검사
+            // 3. 형식 검사
+            //    - 버전 정보가 없어 분석이 안 되는 의존성 파일(package.json 등)은 대신 올릴 파일을 안내
+            //    - 의존성 파일(lock 파일, pom.xml, .jar 등)은 확장자와 상관없이 파일명으로 허용
+            //    - 그 외에는 SBOM/ZIP 확장자 화이트리스트
+            String unsupportedHint = DependencyFileDetector.unsupportedHint(originalName);
+            if (unsupportedHint != null) {
+                return new ApiResponse(false, unsupportedHint);
+            }
             String ext = extensionOf(originalName);
-            if (!ALLOWED_UPLOAD_EXTENSIONS.contains(ext)) {
+            boolean dependencyFile = DependencyFileDetector.isDependencyFile(originalName);
+            if (!dependencyFile && !ALLOWED_UPLOAD_EXTENSIONS.contains(ext)) {
                 return new ApiResponse(false, "지원하지 않는 파일 형식입니다: " + originalName);
             }
 
@@ -338,7 +346,7 @@ public class SbomFileService {
             item.put("mediumCount", countSeverity(results, "Medium"));
             item.put("lowCount", countSeverity(results, "Low"));
             item.put("totalFindings", results.size());
-            item.putAll(buildPolicySummary(results, components));
+            item.putAll(buildPolicySummary(file.getStatus(), results, components));
             putSourceInfo(item, file);
 
             fileList.add(item);
@@ -434,11 +442,45 @@ public class SbomFileService {
         item.put("lowCount", lowCount);
         item.put("totalFindings", results.size());
         item.put("riskScore", riskScore);
-        item.putAll(buildPolicySummary(results, components));
+        item.putAll(buildPolicySummary(file.getStatus(), results, components));
         return item;
     }
 
-    private Map<String, Object> buildPolicySummary(List<ScanResult> results, List<SbomComponent> components) {
+    // 분석이 실패했거나 아직 진행 중이면 취약점 0건이 "안전"을 뜻하지 않으므로 판정하지 않는다.
+    // (판정 값이 null이면 프론트가 정책 칸을 "-"로 표시)
+    private static boolean isPolicyUnavailable(String status) {
+        return "FAILED".equalsIgnoreCase(status) || "ANALYZING".equalsIgnoreCase(status);
+    }
+
+    // 통과인데 취약점이 남아 있으면 "안전"으로 오해하지 않게 건수를 같이 보여준다.
+    private static String passLabel(int findingCount, boolean detailed) {
+        if (findingCount == 0) {
+            return detailed ? "통과" : "정책 통과";
+        }
+        return detailed
+                ? "통과 (취약점 " + findingCount + "건 · 차단 기준 미만)"
+                : "통과 (취약점 " + findingCount + "건)";
+    }
+
+    private static String passSummary(int findingCount) {
+        if (findingCount == 0) {
+            return "현재 기본 정책 기준을 통과했습니다.";
+        }
+        return "취약점 " + findingCount + "건이 있지만 배포 차단·검토 기준(Critical, 금지 패키지, High 5건 이상, "
+                + "주의 라이선스, 수정 버전 없음)에는 해당하지 않습니다. 가능하면 수정 버전으로 올리는 것을 권장합니다.";
+    }
+
+    private Map<String, Object> buildPolicySummary(String status, List<ScanResult> results, List<SbomComponent> components) {
+        if (isPolicyUnavailable(status)) {
+            Map<String, Object> none = new LinkedHashMap<>();
+            none.put("policyDecision", null);
+            none.put("policyDecisionLabel", null);
+            none.put("policySummary", "FAILED".equalsIgnoreCase(status)
+                    ? "분석이 실패해 정책을 판정할 수 없습니다."
+                    : "분석이 끝나면 정책을 판정합니다.");
+            return none;
+        }
+
         long criticalCount = countSeverity(results, "Critical");
         long highCount = countSeverity(results, "High");
         long missingFixCount = results.stream()
@@ -468,8 +510,8 @@ public class SbomFileService {
             policySummary = "차단 대상은 아니지만 보안/라이선스 검토가 필요합니다.";
         } else {
             decision = "PASS";
-            decisionLabel = "정책 통과";
-            policySummary = "현재 기본 정책 기준을 통과했습니다.";
+            decisionLabel = passLabel(results.size(), false);
+            policySummary = passSummary(results.size());
         }
 
         Map<String, Object> policy = new LinkedHashMap<>();
@@ -538,7 +580,24 @@ public class SbomFileService {
 
 
     public ApiResponse getPolicyResult(Long fileSeq, Long requesterMembSeq) {
-        requireOwnedFile(fileSeq, requesterMembSeq);
+        SbomFile policyFile = requireOwnedFile(fileSeq, requesterMembSeq);
+        if (isPolicyUnavailable(policyFile.getStatus())) {
+            boolean failed = "FAILED".equalsIgnoreCase(policyFile.getStatus());
+            Map<String, Object> none = new LinkedHashMap<>();
+            none.put("fileSeq", fileSeq);
+            none.put("decision", "NONE");
+            none.put("decisionLabel", failed ? "판정 불가" : "판정 대기");
+            none.put("summary", failed
+                    ? "분석이 실패해 정책을 판정할 수 없습니다. 파일을 다시 업로드해주세요."
+                    : "분석이 끝나면 정책을 판정합니다.");
+            none.put("criticalCount", 0);
+            none.put("highCount", 0);
+            none.put("mediumCount", 0);
+            none.put("missingFixCount", 0);
+            none.put("violations", List.of());
+            none.put("passedRules", List.of());
+            return new ApiResponse(true, "정책 판정 조회 성공", none);
+        }
         List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
         List<SbomComponent> components = sbomComponentRepository.findByFileSeq(fileSeq);
         List<Map<String, Object>> violations = new ArrayList<>();
@@ -626,12 +685,12 @@ public class SbomFileService {
         boolean hasBlock = violations.stream().anyMatch(item -> "BLOCK".equals(item.get("level")));
         boolean hasReview = violations.stream().anyMatch(item -> "REVIEW".equals(item.get("level")));
         String decision = hasBlock ? "BLOCK" : hasReview ? "REVIEW" : "PASS";
-        String decisionLabel = hasBlock ? "배포 차단" : hasReview ? "검토 필요" : "통과";
+        String decisionLabel = hasBlock ? "배포 차단" : hasReview ? "검토 필요" : passLabel(results.size(), true);
         String summary = hasBlock
                 ? "정책 기준을 위반한 항목이 있어 배포 전 수정이 필요합니다."
                 : hasReview
                 ? "차단 대상은 아니지만 배포 전 보안/라이선스 검토가 필요합니다."
-                : "현재 기본 정책 기준을 통과했습니다.";
+                : passSummary(results.size());
 
         Map<String, Object> data = new LinkedHashMap<>();
         data.put("fileSeq", fileSeq);
@@ -1036,6 +1095,13 @@ public class SbomFileService {
                 return runGrype(generatedSbom.toString(), fileSeq);
             }
 
+            // 의존성 파일(lock 파일, pom.xml, .jar 등)은 SBOM이 아니므로 Syft로 SBOM을 먼저 만든다.
+            // pom.xml / package-lock.json / pnpm-lock.yaml은 확장자가 SBOM과 같아서 아래 SBOM 분기보다 먼저 확인해야 한다.
+            String dependencyFileName = DependencyFileDetector.canonicalName(originalName);
+            if (dependencyFileName != null) {
+                return analyzeDependencyFile(Path.of(filePath), dependencyFileName, fileSeq);
+            }
+
             if (
                     lowerName.endsWith(".json")
                             || lowerName.endsWith(".xml")
@@ -1050,6 +1116,32 @@ public class SbomFileService {
             throw new IllegalArgumentException("지원하지 않는 파일 형식입니다: " + originalName);
         } catch (Exception e) {
             throw new RuntimeException("분석 실패: " + e.getMessage(), e);
+        }
+    }
+
+    // 단일 의존성 파일 분석.
+    // 디스크에는 UUID 이름으로 저장돼 있어서 Syft가 파일 종류를 알 수 없다.
+    // 그래서 임시 폴더에 Syft가 인식하는 원래 이름(dependencyFileName)으로 복사한 뒤 ZIP과 같은 흐름(Syft → 구성요소 저장 → Grype)을 탄다.
+    private int analyzeDependencyFile(Path original, String dependencyFileName, Long fileSeq)
+            throws IOException, InterruptedException {
+        Path workDir = Files.createTempDirectory("sbom-dependency-");
+        Path generatedSbom = null;
+        try {
+            Path target = workDir.resolve(dependencyFileName).normalize();
+            if (!target.startsWith(workDir)) {
+                throw new IllegalArgumentException("잘못된 파일 이름입니다: " + dependencyFileName);
+            }
+            Files.copy(original, target);
+
+            generatedSbom = Files.createTempFile("syft-sbom-", ".json");
+            runSyft(workDir, generatedSbom);
+            saveComponents(generatedSbom.toString(), fileSeq);
+            return runGrype(generatedSbom.toString(), fileSeq);
+        } finally {
+            if (generatedSbom != null) {
+                Files.deleteIfExists(generatedSbom);
+            }
+            deleteDirectoryQuietly(workDir);
         }
     }
 
