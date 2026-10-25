@@ -38,6 +38,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.ZipEntry;
 import java.util.stream.Collectors;
 import java.util.zip.ZipInputStream;
@@ -100,6 +101,95 @@ public class SbomFileService {
             }
             return resolvedGrypeCacheDir;
         }
+    }
+
+    // ── Grype 취약점 DB 준비 ─────────────────────────────────────────
+    // 예전엔 스캔하는 Grype마다 DB를 알아서 내려받았다(auto-update). 그래서 DB가 비어 있을 때
+    // 파일 여러 개를 동시에 올리면 Grype 여러 개가 같은 캐시 폴더에 동시에 다운로드하다가
+    // 서로 꼬여서 "unable to download db: unexpected EOF / database does not exist"로 일부가 FAILED됐다.
+    // → DB 갱신은 락을 잡고 한 번에 하나만(grype db update), 실제 스캔은 자동 갱신을 끄고 실행한다.
+    private static final Object GRYPE_DB_LOCK = new Object();
+    // 스캔할 때마다 원격 확인을 하지 않도록, 마지막 확인 후 이 시간 안에는 다시 확인하지 않는다.
+    private static final long GRYPE_DB_CHECK_INTERVAL_MS = TimeUnit.MINUTES.toMillis(30);
+    private volatile long lastGrypeDbCheckAt = 0L;
+
+    private record GrypeRun(int exitCode, String stdout, String stderr) {
+    }
+
+    // lastGrypeDbCheckAt이 notOlderThan보다 오래됐을 때만 DB를 갱신한다.
+    // 락을 기다리는 동안 다른 스레드가 이미 갱신했으면 다시 받지 않는다.
+    private void ensureGrypeDb(long notOlderThan) throws IOException, InterruptedException {
+        if (lastGrypeDbCheckAt >= notOlderThan) {
+            return;
+        }
+        synchronized (GRYPE_DB_LOCK) {
+            if (lastGrypeDbCheckAt >= notOlderThan) {
+                return;
+            }
+            GrypeRun update = runGrypeCommand(List.of("db", "update"), 10);
+            if (update.exitCode() != 0) {
+                // 네트워크 문제 등으로 갱신만 실패한 경우: 기존 DB가 쓸 수 있으면 그걸로 계속 분석한다.
+                GrypeRun status = runGrypeCommand(List.of("db", "status"), 1);
+                if (status.exitCode() != 0) {
+                    throw new RuntimeException("Grype 취약점 DB를 준비하지 못했습니다: " + update.stderr());
+                }
+                System.err.println("[grype-db] DB 갱신 실패 - 기존 DB로 계속 분석: " + update.stderr());
+            }
+            lastGrypeDbCheckAt = System.currentTimeMillis();
+        }
+    }
+
+    private static boolean isMissingGrypeDb(String grypeLog) {
+        String log = grypeLog == null ? "" : grypeLog.toLowerCase();
+        return log.contains("database does not exist") || log.contains("failed to load vulnerability db");
+    }
+
+    // Grype 실행. stdout(JSON 결과)과 stderr(경고/진행 로그)를 따로 받는다.
+    // (예전엔 redirectErrorStream(true)로 합쳐 읽어서 경고 한 줄만 섞여도 JSON 파싱이 깨질 수 있었음)
+    private GrypeRun runGrypeCommand(List<String> args, long timeoutMinutes) throws IOException, InterruptedException {
+        List<String> command = new ArrayList<>();
+        command.add("/usr/local/bin/grype");
+        command.addAll(args);
+
+        Path stdoutFile = Files.createTempFile("grype-out-", ".log");
+        Path stderrFile = Files.createTempFile("grype-err-", ".log");
+        try {
+            ProcessBuilder pb = new ProcessBuilder(command);
+            pb.environment().put("GRYPE_DB_CACHE_DIR", resolveGrypeCacheDir());
+            pb.environment().put("GRYPE_DB_AUTO_UPDATE", "false");
+            pb.environment().put("GRYPE_CHECK_FOR_APP_UPDATE", "false");
+            pb.redirectOutput(stdoutFile.toFile());
+            pb.redirectError(stderrFile.toFile());
+
+            Process process = pb.start();
+            if (!process.waitFor(timeoutMinutes, TimeUnit.MINUTES)) {
+                process.destroyForcibly();
+                return new GrypeRun(-1, "", "Grype 실행 시간 초과(" + timeoutMinutes + "분): " + String.join(" ", args));
+            }
+            return new GrypeRun(process.exitValue(), Files.readString(stdoutFile), Files.readString(stderrFile));
+        } finally {
+            Files.deleteIfExists(stdoutFile);
+            Files.deleteIfExists(stderrFile);
+        }
+    }
+
+    // SBOM 하나를 스캔해서 Grype JSON 결과를 돌려준다. (분석·모니터링 공통)
+    private String runGrypeScan(String sbomPath) throws IOException, InterruptedException {
+        long startedAt = System.currentTimeMillis();
+        ensureGrypeDb(startedAt - GRYPE_DB_CHECK_INTERVAL_MS);
+
+        List<String> args = List.of("sbom:" + sbomPath, "-o", "json");
+        GrypeRun run = runGrypeCommand(args, 10);
+        if (run.exitCode() != 0 && isMissingGrypeDb(run.stderr())) {
+            // DB가 지워졌거나 깨진 경우 한 번만 다시 받고 재시도
+            // (startedAt 이후에 다른 스캔이 이미 받아뒀으면 다시 받지 않음)
+            ensureGrypeDb(startedAt + 1);
+            run = runGrypeCommand(args, 10);
+        }
+        if (run.exitCode() != 0) {
+            throw new RuntimeException("Grype 실행 실패: " + run.stderr());
+        }
+        return run.stdout();
     }
 
     // 분석기(Syft/Grype)가 실제로 다룰 수 있는 확장자만 허용한다.
@@ -1286,19 +1376,8 @@ public class SbomFileService {
     }
 
     private int runGrype(String sbomPath, Long fileSeq) throws IOException, InterruptedException {
-        // Grype 실행 (JSON 형식으로 결과 받기)
-        ProcessBuilder pb = new ProcessBuilder(
-                "/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json"
-        );
-        pb.environment().put("GRYPE_DB_CACHE_DIR", resolveGrypeCacheDir());
-        pb.redirectErrorStream(true);
-        Process process = pb.start();
-        String output = readProcessOutput(process.getInputStream());
-        int exitCode = process.waitFor();
-
-        if (exitCode != 0) {
-            throw new RuntimeException("Grype 실행 실패: " + output);
-        }
+        // Grype 실행 (JSON 형식으로 결과 받기) - DB 준비·재시도는 runGrypeScan이 담당
+        String output = runGrypeScan(sbomPath);
 
         // 결과 JSON 파싱 (Leading zeroes 허용)
         ObjectMapper mapper = new ObjectMapper()
@@ -1762,12 +1841,8 @@ public class SbomFileService {
     }
 
     private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, Set<String> existingIds) throws Exception {
-        ProcessBuilder pb = new ProcessBuilder("/usr/local/bin/grype", "sbom:" + sbomPath, "-o", "json");
-        pb.environment().put("GRYPE_DB_CACHE_DIR", resolveGrypeCacheDir());
-        pb.redirectErrorStream(true);
-        Process process = pb.start();
-        String output = readProcessOutput(process.getInputStream());
-        process.waitFor();
+        // 예전엔 종료 코드를 안 보고 결과를 파싱해서, 실패하면 JSON 파싱 오류로만 보였다.
+        String output = runGrypeScan(sbomPath);
 
         ObjectMapper mapper = new ObjectMapper()
                 .configure(com.fasterxml.jackson.core.JsonParser.Feature.ALLOW_NUMERIC_LEADING_ZEROS, true);
