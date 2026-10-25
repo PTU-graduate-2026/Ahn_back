@@ -1778,7 +1778,8 @@ public class SbomFileService {
 
     // ===== 패키지 모니터링 =====
 
-    @Scheduled(cron = "0 0 9 * * *") // 매일 오전 9시 실행
+    // 기본: 매일 오전 9시. 로컬 테스트 때는 환경변수 APP_MONITOR_CRON으로 바꿀 수 있다 (예: "0 * * * * *" = 매분)
+    @Scheduled(cron = "${app.monitor.cron:0 0 9 * * *}")
     public void monitorForNewVulnerabilities() {
         System.out.println("[모니터링] 새 취약점 탐지 시작");
         List<SbomFile> files = sbomFileRepository.findByStatus("DONE");
@@ -1799,21 +1800,11 @@ public class SbomFileService {
             return;
         }
 
-        String fileNm = sbomFile.getFileNm() == null ? "" : sbomFile.getFileNm().toLowerCase();
-        Path tempExtractDir = null;
-        Path tempSbomFile = null;
-        String grypeTarget;
-
+        // 재검사도 처음 분석할 때와 같은 방식으로 Grype에 넣을 SBOM을 준비한다.
+        // (예전엔 ZIP이 아니면 원본을 그대로 Grype에 넣어서 YAML SBOM·의존성 파일은 매번 실패했음)
+        List<Path> tempPaths = new ArrayList<>();
         try {
-            if (fileNm.endsWith(".zip")) {
-                tempExtractDir = Files.createTempDirectory("sbom-monitor-");
-                unzipSafely(Path.of(filePath), tempExtractDir);
-                tempSbomFile = Files.createTempFile("syft-monitor-", ".json");
-                runSyft(tempExtractDir, tempSbomFile);
-                grypeTarget = tempSbomFile.toString();
-            } else {
-                grypeTarget = filePath;
-            }
+            String grypeTarget = prepareMonitoringScanTarget(filePath, sbomFile.getFileNm(), tempPaths).toString();
 
             // 기존 vulnId 목록
             Set<String> existingIds = scanResultRepository.findByFileSeq(sbomFile.getFileSeq())
@@ -1831,13 +1822,59 @@ public class SbomFileService {
                 System.out.println("[모니터링] fileSeq=" + sbomFile.getFileSeq() + " 새 취약점 " + newResults.size() + "개");
             }
         } finally {
-            if (tempSbomFile != null) Files.deleteIfExists(tempSbomFile);
-            if (tempExtractDir != null) {
-                try (var stream = Files.walk(tempExtractDir)) {
-                    stream.sorted(Comparator.reverseOrder()).forEach(p -> p.toFile().delete());
+            for (Path temp : tempPaths) {
+                if (Files.isDirectory(temp)) {
+                    deleteDirectoryQuietly(temp);
+                } else {
+                    Files.deleteIfExists(temp);
                 }
             }
         }
+    }
+
+    // 모니터링 재검사용 Grype 입력(SBOM) 준비. 만든 임시 파일/폴더는 tempPaths에 담아서 호출한 쪽이 지운다.
+    // - ZIP: 압축 해제 → Syft로 SBOM 생성
+    // - 의존성 파일(lock 파일, pom.xml, .jar 등): 임시 폴더에 원래 이름으로 복사 → Syft로 SBOM 생성
+    // - YAML SBOM: Syft/Grype가 못 읽으므로 같은 구조의 JSON으로 변환
+    // - 그 외 SBOM(JSON/XML/SPDX tag-value): Grype가 직접 읽음
+    // 판별은 analyzeFile과 같은 순서(ZIP → 의존성 파일 → SBOM). pnpm-lock.yaml이 YAML SBOM으로 잘못 가지 않도록 의존성 파일을 먼저 본다.
+    private Path prepareMonitoringScanTarget(String filePath, String originalName, List<Path> tempPaths)
+            throws IOException, InterruptedException {
+        String lowerName = originalName == null ? "" : originalName.toLowerCase();
+        Path source = Path.of(filePath);
+
+        if (lowerName.endsWith(".zip")) {
+            Path extractDir = Files.createTempDirectory("sbom-monitor-");
+            tempPaths.add(extractDir);
+            unzipSafely(source, extractDir);
+            Path generated = Files.createTempFile("syft-monitor-", ".json");
+            tempPaths.add(generated);
+            runSyft(extractDir, generated);
+            return generated;
+        }
+
+        String dependencyFileName = DependencyFileDetector.canonicalName(originalName);
+        if (dependencyFileName != null) {
+            Path workDir = Files.createTempDirectory("sbom-monitor-dependency-");
+            tempPaths.add(workDir);
+            Path target = workDir.resolve(dependencyFileName).normalize();
+            if (!target.startsWith(workDir)) {
+                throw new IllegalArgumentException("잘못된 파일 이름입니다: " + dependencyFileName);
+            }
+            Files.copy(source, target);
+            Path generated = Files.createTempFile("syft-monitor-", ".json");
+            tempPaths.add(generated);
+            runSyft(workDir, generated);
+            return generated;
+        }
+
+        if (lowerName.endsWith(".yaml") || lowerName.endsWith(".yml")) {
+            Path yamlAsJson = YamlSbomConverter.convertToJson(source);
+            tempPaths.add(yamlAsJson);
+            return yamlAsJson;
+        }
+
+        return source;
     }
 
     private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, Set<String> existingIds) throws Exception {
