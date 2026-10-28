@@ -86,7 +86,7 @@ public class ReportMailService {
             MimeMessageHelper helper = new MimeMessageHelper(message, true, "UTF-8");
             helper.setTo(member.getMembEmail());
             helper.setSubject("[ZeroCheck SBOM] 분석 결과 보고서 - " + file.getFileNm());
-            helper.setText(buildBody(member, file, scanResultRepository.findByFileSeq(fileSeq)), false);
+            helper.setText(buildBody(member, file, ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq))), false);
             helper.addAttachment("zerocheck-report-" + fileSeq + ".pdf", new ByteArrayResource(pdf), "application/pdf");
             mailSender.send(message);
         } catch (Exception e) {

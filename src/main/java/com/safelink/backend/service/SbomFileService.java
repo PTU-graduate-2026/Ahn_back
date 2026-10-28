@@ -371,7 +371,7 @@ public class SbomFileService {
 
     public ApiResponse getScanResults(Long fileSeq, Long requesterMembSeq) {
         requireOwnedFile(fileSeq, requesterMembSeq);
-        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq));
 
         Map<String, Object> data = new HashMap<>();
         data.put("fileSeq", fileSeq);
@@ -389,7 +389,7 @@ public class SbomFileService {
         data.put("fileName", file.getFileNm());
         data.put("status", file.getStatus());
         data.put("uploadDate", file.getUploadDt());
-        data.put("scanCount", scanResultRepository.findByFileSeq(fileSeq).size());
+        data.put("scanCount", ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq)).size());
         data.put("componentCount", sbomComponentRepository.findByFileSeq(fileSeq).size());
         putSourceInfo(data, file);
 
@@ -400,7 +400,7 @@ public class SbomFileService {
             sbomFileRepository.findById(prevFileSeq)
                     .filter(prev -> prev.getMembSeq().equals(requesterMembSeq))
                     .ifPresent(prev -> {
-                        data.put("prevScanCount", scanResultRepository.findByFileSeq(prevFileSeq).size());
+                        data.put("prevScanCount", ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(prevFileSeq)).size());
                         data.put("prevCommitSha", prev.getRepoCommitSha());
                     });
         }
@@ -424,7 +424,7 @@ public class SbomFileService {
         List<Map<String, Object>> fileList = new ArrayList<>();
 
         for (SbomFile file : files) {
-            List<ScanResult> results = scanResultRepository.findByFileSeq(file.getFileSeq());
+            List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(file.getFileSeq()));
             List<SbomComponent> components = sbomComponentRepository.findByFileSeq(file.getFileSeq());
 
             Map<String, Object> item = new LinkedHashMap<>();
@@ -456,9 +456,9 @@ public class SbomFileService {
         Set<Long> fileSeqs = files.stream()
                 .map(SbomFile::getFileSeq)
                 .collect(Collectors.toSet());
-        List<ScanResult> allResults = scanResultRepository.findAll().stream()
+        List<ScanResult> allResults = ScanResultDedup.dedupe(scanResultRepository.findAll().stream()
                 .filter(result -> fileSeqs.contains(result.getFileSeq()))
-                .collect(Collectors.toList());
+                .collect(Collectors.toList()));
         List<SbomComponent> allComponents = sbomComponentRepository.findAll().stream()
                 .filter(component -> fileSeqs.contains(component.getFileSeq()))
                 .collect(Collectors.toList());
@@ -514,7 +514,7 @@ public class SbomFileService {
     }
 
     private Map<String, Object> buildFileSummary(SbomFile file) {
-        List<ScanResult> results = scanResultRepository.findByFileSeq(file.getFileSeq());
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(file.getFileSeq()));
         List<SbomComponent> components = sbomComponentRepository.findByFileSeq(file.getFileSeq());
         long criticalCount = countSeverity(results, "Critical");
         long highCount = countSeverity(results, "High");
@@ -629,7 +629,7 @@ public class SbomFileService {
     }
     public ApiResponse getFixPlan(Long fileSeq, Long requesterMembSeq) {
         requireOwnedFile(fileSeq, requesterMembSeq);
-        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq));
         List<Map<String, Object>> fixes = new ArrayList<>();
         Set<String> addedKeys = new HashSet<>();
         int autoFixCount = 0;
@@ -699,7 +699,7 @@ public class SbomFileService {
             none.put("passedRules", List.of());
             return new ApiResponse(true, "정책 판정 조회 성공", none);
         }
-        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq));
         List<SbomComponent> components = sbomComponentRepository.findByFileSeq(fileSeq);
         if (components.isEmpty() && results.isEmpty()) {
             // 예: 의존성 파일 없이 소스코드만 든 ZIP → 취약점 0건이지만 "안전"이 아니라 검사할 게 없었던 것
@@ -1065,7 +1065,7 @@ public class SbomFileService {
         allFixes.putAll(npmFixVersions);
         allFixes.putAll(javaFixVersions);
 
-        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq));
         Map<String, ScanResult> bestMatchByPkg = new LinkedHashMap<>();
         for (ScanResult result : results) {
             String fixed = allFixes.get(result.getPkgName());
@@ -1483,7 +1483,8 @@ public class SbomFileService {
         JsonNode matches = root.path("matches");
 
         // 각 취약점을 DB에 저장
-        int scanCount = 0;
+        // Grype가 같은 CVE를 GHSA·NVD 기록으로 따로 매칭할 때가 있어서, 같은 취약점은 정보가 더 좋은 행 하나만 저장한다.
+        Map<String, ScanResult> uniqueResults = new LinkedHashMap<>();
         for (JsonNode match : matches) {
             JsonNode vulnerability = match.path("vulnerability");
             ScanResult result = new ScanResult();
@@ -1497,11 +1498,15 @@ public class SbomFileService {
             result.setSeverity(vulnerability.path("severity").asText());
             result.setFixedVer(pickFixedVersion(vulnerability, result.getPkgVersion()));
             applyRiskScores(result, match); // CVSS(extractCvssScore 규칙)·버전·EPSS·KEV
-            scanResultRepository.save(result);
-            scanCount++;
+            String key = ScanResultDedup.key(result);
+            ScanResult current = uniqueResults.get(key);
+            if (current == null || ScanResultDedup.isBetter(result, current)) {
+                uniqueResults.put(key, result);
+            }
         }
 
-        return scanCount;
+        scanResultRepository.saveAll(uniqueResults.values());
+        return uniqueResults.size();
     }
 
     private int saveComponents(String sbomPath, Long fileSeq) throws IOException {
@@ -1758,7 +1763,7 @@ public class SbomFileService {
 
     // GithubPrService가 GitHub PR용 fix 버전 계산에도 그대로 재사용한다 (ZIP 다운로드와 동일한 계산).
     public Map<String, String> getBestFixVersions(Long fileSeq, Set<String> supportedTypes) {
-        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq));
         Map<String, String> versions = new HashMap<>();
 
         for (ScanResult result : results) {
@@ -2139,7 +2144,12 @@ public class SbomFileService {
         JsonNode root = mapper.readTree(output);
         JsonNode matches = root.path("matches");
 
-        List<ScanResult> newResults = new ArrayList<>();
+        // 이미 저장된 취약점의 키 (CVE 번호 + 패키지 + 버전) — GHSA/CVE처럼 ID만 다른 같은 취약점을 새 취약점으로 착각하지 않게
+        Set<String> existingKeys = existingResults.stream()
+                .map(ScanResultDedup::key)
+                .collect(Collectors.toSet());
+        Map<String, ScanResult> newByKey = new LinkedHashMap<>();
+
         for (JsonNode match : matches) {
             JsonNode vulnerability = match.path("vulnerability");
             String vulnId = vulnerability.path("id").asText("");
@@ -2168,9 +2178,16 @@ public class SbomFileService {
             result.setSeverity(vulnerability.path("severity").asText());
             result.setFixedVer(pickFixedVersion(vulnerability, result.getPkgVersion()));
             applyRiskScores(result, match); // CVSS(extractCvssScore 규칙)·버전·EPSS·KEV
-            newResults.add(result);
+            String key = ScanResultDedup.key(result);
+            if (existingKeys.contains(key)) {
+                continue; // 이미 알고 있는 취약점이 다른 ID(GHSA 등)로 다시 잡힌 것
+            }
+            ScanResult current = newByKey.get(key);
+            if (current == null || ScanResultDedup.isBetter(result, current)) {
+                newByKey.put(key, result);
+            }
         }
-        return newResults;
+        return new ArrayList<>(newByKey.values());
     }
 
     private void sendMonitoringAlert(SbomFile sbomFile, List<ScanResult> newResults) {
