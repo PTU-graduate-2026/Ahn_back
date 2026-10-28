@@ -4,6 +4,7 @@ import com.safelink.backend.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import com.safelink.backend.service.ReportMailService;
 import com.safelink.backend.service.SbomFileDeleteService;
 import com.safelink.backend.service.SbomFileService;
 import jakarta.servlet.http.HttpSession;
@@ -27,6 +28,9 @@ public class SbomFileController {
 
     @Autowired
     private SbomFileDeleteService sbomFileDeleteService;
+
+    @Autowired
+    private ReportMailService reportMailService;
 
     // 세션에 로그인 시 저장해둔 membSeq를 꺼낸다.
     // /api/** 요청은 AuthInterceptor가 이미 세션 존재를 검증했으므로 여기선 null이 아니어야 정상이다.
@@ -91,6 +95,15 @@ public class SbomFileController {
     @GetMapping("/files/{fileSeq}/policy-result")
     public ApiResponse getPolicyResult(@Parameter(description = "파일 번호") @PathVariable Long fileSeq, HttpSession session) {
         return sbomFileService.getPolicyResult(fileSeq, requireMembSeq(session));
+    }
+
+    @Operation(summary = "분석 결과 메일 보내기", description = "프론트에서 만든 PDF 보고서를 첨부해 로그인한 본인 이메일로 보냅니다. 회원당 1분에 한 번만 보낼 수 있습니다.")
+    @PostMapping("/files/{fileSeq}/report-mail")
+    public ApiResponse sendReportMail(
+            @Parameter(description = "파일 번호") @PathVariable Long fileSeq,
+            @Parameter(description = "첨부할 PDF 보고서") @RequestParam("report") MultipartFile report,
+            HttpSession session) {
+        return reportMailService.sendReportMail(fileSeq, requireMembSeq(session), report);
     }
 
     @Operation(summary = "수정 ZIP 다운로드", description = "package.json, package-lock.json, pom.xml 등 자동 수정 가능한 의존성 버전을 반영한 ZIP 파일을 다운로드합니다.")
