@@ -3,6 +3,7 @@ package com.safelink.backend.entity;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 @Entity
@@ -43,14 +44,16 @@ public class ScanResult {
     @Column(name = "FIXED_VER")
     private String fixedVer;
 
-    // ── 위험도 점수 (2026-10-28 추가, sql/2026-10-28_scan_result_scores.sql) ──
+    // ── 위험도 점수 (2026-10-28) ──
+    // CVSS 기본 점수(0.0~10.0). 점수를 못 구한 취약점이나 이 컬럼이 생기기 전 결과는 null.
+    // (sql/2026-10-28_scan_result_cvss_score.sql)
+    @Column(name = "CVSS_SCORE", precision = 3, scale = 1)
+    private BigDecimal cvssScore;
+
+    // 아래 3개: sql/2026-10-28_scan_result_epss_kev.sql
     // 예전 분석 기록은 NULL → 매일 모니터링 재검사 때 원본이 남아 있으면 채워진다.
 
-    // CVSS 기본 점수(0~10). 출처가 여러 개면 가장 최신 CVSS 버전, 같은 버전이면 높은 점수
-    @Column(name = "CVSS_SCORE")
-    private Double cvssScore;
-
-    // 위 점수의 CVSS 버전 (예: "3.1", "4.0")
+    // 위 CVSS 점수의 버전 (예: "3.1", "4.0")
     @Column(name = "CVSS_VERSION")
     private String cvssVersion;
 

@@ -27,6 +27,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -1493,11 +1495,8 @@ public class SbomFileService {
             result.setPkgType(match.path("artifact").path("type").asText(""));
             result.setPkgVersion(match.path("artifact").path("version").asText());
             result.setSeverity(vulnerability.path("severity").asText());
-            result.setFixedVer(
-                    vulnerability.path("fix").path("versions")
-                            .path(0).asText("")
-            );
-            applyRiskScores(result, match);
+            result.setFixedVer(pickFixedVersion(vulnerability, result.getPkgVersion()));
+            applyRiskScores(result, match); // CVSS(extractCvssScore 규칙)·버전·EPSS·KEV
             scanResultRepository.save(result);
             scanCount++;
         }
@@ -1597,33 +1596,33 @@ public class SbomFileService {
     }
 
     // Grype 결과의 위험도 점수(CVSS·EPSS·KEV)를 ScanResult에 옮긴다. 값이 바뀌었으면 true.
+    // CVSS 점수는 extractCvssScore 규칙(CVSS 3.x 이상 중 최고 점수)을 그대로 쓰고, 그 점수의 CVSS 버전을 같이 저장한다.
     // GHSA 등은 점수가 relatedVulnerabilities(NVD) 쪽에만 있는 경우가 있어서 둘 다 본다.
+    // 모니터링 재검사에서 이미 저장된 결과의 점수를 채우거나 갱신할 때도 쓴다.
     private boolean applyRiskScores(ScanResult result, JsonNode match) {
         List<JsonNode> sources = new ArrayList<>();
         sources.add(match.path("vulnerability"));
         match.path("relatedVulnerabilities").forEach(sources::add);
 
-        Double bestScore = null;
-        String bestVersion = null;
-        double bestVersionNum = -1;
+        BigDecimal score = extractCvssScore(match);
+        String version = null;
+        double versionNum = -1;
         Double epss = null;
         boolean kev = false;
 
         for (JsonNode source : sources) {
             for (JsonNode cvss : source.path("cvss")) {
-                double score = cvss.path("metrics").path("baseScore").asDouble(-1);
-                if (score < 0 || score > 10) {
+                // 고른 점수와 같은 점수를 가진 항목 중 가장 최신 CVSS 버전을 기록
+                JsonNode scoreNode = cvss.path("metrics").path("baseScore");
+                if (score == null || !scoreNode.isNumber()) {
                     continue;
                 }
-                String version = cvss.path("version").asText("");
-                double versionNum = parseCvssVersion(version);
-                boolean better = bestScore == null
-                        || versionNum > bestVersionNum
-                        || (versionNum == bestVersionNum && score > bestScore);
-                if (better) {
-                    bestScore = score;
-                    bestVersion = version.isBlank() ? null : version;
-                    bestVersionNum = versionNum;
+                BigDecimal entryScore = BigDecimal.valueOf(scoreNode.asDouble()).setScale(1, RoundingMode.HALF_UP);
+                String entryVersion = cvss.path("version").asText("");
+                double entryVersionNum = parseCvssVersion(entryVersion);
+                if (entryScore.compareTo(score) == 0 && !entryVersion.isBlank() && entryVersionNum > versionNum) {
+                    version = entryVersion;
+                    versionNum = entryVersionNum;
                 }
             }
             for (JsonNode e : source.path("epss")) {
@@ -1638,15 +1637,23 @@ public class SbomFileService {
         }
 
         String kevYn = kev ? "Y" : "N";
-        boolean changed = !Objects.equals(result.getCvssScore(), bestScore)
-                || !Objects.equals(result.getCvssVersion(), bestVersion)
+        boolean changed = !sameScore(result.getCvssScore(), score)
+                || !Objects.equals(result.getCvssVersion(), version)
                 || !Objects.equals(result.getEpssScore(), epss)
                 || !Objects.equals(result.getKevYn(), kevYn);
-        result.setCvssScore(bestScore);
-        result.setCvssVersion(bestVersion);
+        result.setCvssScore(score);
+        result.setCvssVersion(version);
         result.setEpssScore(epss);
         result.setKevYn(kevYn);
         return changed;
+    }
+
+    // DB에서 읽은 DECIMAL은 소수 자릿수가 다를 수 있어서 equals 대신 compareTo로 비교
+    private static boolean sameScore(BigDecimal a, BigDecimal b) {
+        if (a == null || b == null) {
+            return a == b;
+        }
+        return a.compareTo(b) == 0;
     }
 
     private static double parseCvssVersion(String version) {
@@ -1655,6 +1662,81 @@ public class SbomFileService {
         } catch (NumberFormatException e) {
             return 0;
         }
+    }
+
+    // Grype는 한 취약점에 계열별 수정 버전을 여러 개 줄 수 있다(예: PHP 8.2.35, 8.3.36, 8.4.27, 8.5.12).
+    // 예전엔 첫 번째만 저장해서 PHP 8.3.30에게 "8.2.35 이상"(낮은 버전)을 안내하는 문제가 있었다.
+    // 선택 규칙:
+    //   1) 현재 버전과 같은 계열(major.minor)의 수정 버전이 있으면 그중 가장 낮은 것
+    //   2) 없으면 현재 버전보다 높은 수정 버전 중 가장 낮은 것
+    //   3) 그것도 없으면 첫 번째 값 (수정 버전이 없으면 빈 문자열)
+    private String pickFixedVersion(JsonNode vulnerability, String currentVersion) {
+        List<String> versions = new ArrayList<>();
+        for (JsonNode node : vulnerability.path("fix").path("versions")) {
+            String value = node.asText("").trim();
+            if (!value.isEmpty()) versions.add(value);
+        }
+        if (versions.isEmpty()) return "";
+        if (versions.size() == 1 || currentVersion == null || currentVersion.isBlank()) {
+            return versions.get(0);
+        }
+
+        String currentBranch = majorMinor(currentVersion);
+        String sameBranch = null;
+        String nextHigher = null;
+        for (String candidate : versions) {
+            if (majorMinor(candidate).equals(currentBranch)
+                    && (sameBranch == null || compareVersions(candidate, sameBranch) < 0)) {
+                sameBranch = candidate;
+            }
+            if (compareVersions(candidate, currentVersion) > 0
+                    && (nextHigher == null || compareVersions(candidate, nextHigher) < 0)) {
+                nextHigher = candidate;
+            }
+        }
+        if (sameBranch != null) return sameBranch;
+        if (nextHigher != null) return nextHigher;
+        return versions.get(0);
+    }
+
+    // "8.3.30" -> "8.3" (숫자가 아닌 문자가 나오면 거기까지만 본다)
+    private String majorMinor(String version) {
+        String[] parts = version.split("\\.");
+        int major = parseVersionPart(parts.length > 0 ? parts[0] : "0");
+        int minor = parseVersionPart(parts.length > 1 ? parts[1] : "0");
+        return major + "." + minor;
+    }
+
+    // Grype 결과에서 CVSS 기본 점수를 뽑는다.
+    // 점수는 CVSS 버전·출처(NVD, GitHub 등)마다 다를 수 있어서 규칙을 하나로 고정한다:
+    //   1) 취약점 본문과 relatedVulnerabilities의 cvss 항목을 모두 모은다.
+    //   2) CVSS 3.x 이상 항목이 있으면 그중 가장 높은 baseScore, 없으면 전체 중 가장 높은 baseScore.
+    // 점수가 하나도 없으면 null (화면에서는 점수 없이 위험도 등급만 보여준다).
+    private BigDecimal extractCvssScore(JsonNode match) {
+        List<JsonNode> entries = new ArrayList<>();
+        match.path("vulnerability").path("cvss").forEach(entries::add);
+        for (JsonNode related : match.path("relatedVulnerabilities")) {
+            related.path("cvss").forEach(entries::add);
+        }
+
+        double bestModern = -1;
+        double bestAny = -1;
+        for (JsonNode entry : entries) {
+            JsonNode scoreNode = entry.path("metrics").path("baseScore");
+            if (!scoreNode.isNumber()) continue;
+            double score = scoreNode.asDouble();
+            if (score < 0 || score > 10) continue;
+
+            bestAny = Math.max(bestAny, score);
+            String version = entry.path("version").asText("");
+            if (!version.isEmpty() && !version.startsWith("2")) {
+                bestModern = Math.max(bestModern, score);
+            }
+        }
+
+        double chosen = bestModern >= 0 ? bestModern : bestAny;
+        if (chosen < 0) return null;
+        return BigDecimal.valueOf(chosen).setScale(1, RoundingMode.HALF_UP);
     }
 
     private String findCveId(JsonNode match) {
@@ -2084,8 +2166,8 @@ public class SbomFileService {
             result.setPkgType(match.path("artifact").path("type").asText(""));
             result.setPkgVersion(match.path("artifact").path("version").asText());
             result.setSeverity(vulnerability.path("severity").asText());
-            result.setFixedVer(vulnerability.path("fix").path("versions").path(0).asText(""));
-            applyRiskScores(result, match);
+            result.setFixedVer(pickFixedVersion(vulnerability, result.getPkgVersion()));
+            applyRiskScores(result, match); // CVSS(extractCvssScore 규칙)·버전·EPSS·KEV
             newResults.add(result);
         }
         return newResults;
