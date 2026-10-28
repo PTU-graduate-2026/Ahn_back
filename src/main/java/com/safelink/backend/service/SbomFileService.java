@@ -34,6 +34,7 @@ import java.util.LinkedHashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
@@ -570,6 +571,14 @@ public class SbomFileService {
                     : "분석이 끝나면 정책을 판정합니다.");
             return none;
         }
+        // 구성요소를 하나도 못 찾았으면 "취약점 0건 = 통과"가 아니라 판정할 대상이 없는 것
+        if (components.isEmpty() && results.isEmpty()) {
+            Map<String, Object> none = new LinkedHashMap<>();
+            none.put("policyDecision", null);
+            none.put("policyDecisionLabel", null);
+            none.put("policySummary", "분석할 구성요소를 찾지 못해 정책을 판정할 수 없습니다.");
+            return none;
+        }
 
         long criticalCount = countSeverity(results, "Critical");
         long highCount = countSeverity(results, "High");
@@ -690,6 +699,22 @@ public class SbomFileService {
         }
         List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
         List<SbomComponent> components = sbomComponentRepository.findByFileSeq(fileSeq);
+        if (components.isEmpty() && results.isEmpty()) {
+            // 예: 의존성 파일 없이 소스코드만 든 ZIP → 취약점 0건이지만 "안전"이 아니라 검사할 게 없었던 것
+            Map<String, Object> none = new LinkedHashMap<>();
+            none.put("fileSeq", fileSeq);
+            none.put("decision", "NONE");
+            none.put("decisionLabel", "판정 불가");
+            none.put("summary", "분석할 구성요소(라이브러리)를 찾지 못해 정책을 판정할 수 없습니다. "
+                    + "프로젝트 ZIP이면 package-lock.json, requirements.txt, pom.xml 같은 의존성 파일이 들어 있는지 확인해주세요.");
+            none.put("criticalCount", 0);
+            none.put("highCount", 0);
+            none.put("mediumCount", 0);
+            none.put("missingFixCount", 0);
+            none.put("violations", List.of());
+            none.put("passedRules", List.of());
+            return new ApiResponse(true, "정책 판정 조회 성공", none);
+        }
         List<Map<String, Object>> violations = new ArrayList<>();
         List<Map<String, Object>> passedRules = new ArrayList<>();
 
@@ -806,7 +831,10 @@ public class SbomFileService {
         return item;
     }
 
+    // 반환한 ZIP은 임시 파일이다. 호출한 쪽(컨트롤러)이 응답을 보낸 뒤 지운다.
     public Path createFixedZip(Long fileSeq, Long requesterMembSeq) {
+        Path fixSourceDir = null;
+        Path fixedZipOnError = null;
         try {
             SbomFile sbomFile = requireOwnedFile(fileSeq, requesterMembSeq);
 
@@ -822,6 +850,7 @@ public class SbomFileService {
             }
 
             Path extractDir = Files.createTempDirectory("sbom-fix-source-");
+            fixSourceDir = extractDir;
             unzipSafely(Path.of(sbomFile.getFilePath()), extractDir);
 
             int changedFiles = applyNpmFixes(extractDir, npmFixVersions);
@@ -845,7 +874,9 @@ public class SbomFileService {
             writeFixSummaryFile(extractDir, fileSeq, npmFixVersions, javaFixVersions, npmVerify, javaVerify);
 
             Path outputZip = Files.createTempFile("fixed-" + fileSeq + "-", ".zip");
+            fixedZipOnError = outputZip;
             zipDirectory(extractDir, outputZip);
+            fixedZipOnError = null; // 정상 완료 → 지우지 않고 돌려줌
             return outputZip;
         } catch (FileAccessDeniedException e) {
             // 소유권 오류는 그대로 던져서 GlobalExceptionHandler가 403으로 응답하게 한다.
@@ -857,6 +888,62 @@ public class SbomFileService {
             System.err.println("[fix-zip][fileSeq=" + fileSeq + "] 수정된 ZIP 생성 실패: " + e);
             e.printStackTrace();
             throw new RuntimeException("수정된 ZIP 생성 실패: " + e.getMessage(), e);
+        } finally {
+            // 예전엔 압축 해제한 작업 폴더를 지우지 않아서 다운로드할 때마다 /tmp에 쌓였다.
+            deleteDirectoryQuietly(fixSourceDir);
+            if (fixedZipOnError != null) {
+                try {
+                    Files.deleteIfExists(fixedZipOnError);
+                } catch (IOException ignored) {
+                    // 아래 정기 정리(cleanupStaleTempFiles)가 다시 지운다
+                }
+            }
+        }
+    }
+
+    // ── 임시 파일 정기 정리 (안전장치) ──────────────────────────────
+    // 정상 흐름에선 각자 finally에서 지우지만, 서버가 분석 도중 꺼지는 등으로 남은 것과
+    // 예전 버전이 남긴 것을 치운다. 이 서비스가 만드는 접두어만 지우고,
+    // 업로드 원본 폴더(/tmp/sbom-uploads)는 접두어가 달라서 절대 대상이 되지 않는다.
+    private static final List<String> TEMP_PREFIXES = List.of(
+            "sbom-extract-", "syft-sbom-", "sbom-dependency-", "sbom-converted-", "sbom-yaml-",
+            "sbom-fix-source-", "sbom-fix-scan-", "fixed-", "grype-out-", "grype-err-",
+            "sbom-monitor-", "syft-monitor-"
+    );
+    // 분석·다운로드가 이보다 오래 걸리는 일은 없으므로 그보다 오래된 것만 지운다.
+    private static final long STALE_TEMP_AGE_MS = TimeUnit.HOURS.toMillis(6);
+
+    @Scheduled(cron = "0 30 * * * *") // 매시 30분
+    public void cleanupStaleTempFiles() {
+        Path tmpDir = Path.of(System.getProperty("java.io.tmpdir"));
+        long cutoff = System.currentTimeMillis() - STALE_TEMP_AGE_MS;
+        int removed = 0;
+        try (var entries = Files.list(tmpDir)) {
+            for (Path entry : (Iterable<Path>) entries::iterator) {
+                String name = entry.getFileName().toString();
+                if (TEMP_PREFIXES.stream().noneMatch(name::startsWith)) {
+                    continue;
+                }
+                try {
+                    if (Files.getLastModifiedTime(entry).toMillis() > cutoff) {
+                        continue;
+                    }
+                    if (Files.isDirectory(entry)) {
+                        deleteDirectoryQuietly(entry);
+                    } else {
+                        Files.deleteIfExists(entry);
+                    }
+                    removed++;
+                } catch (IOException e) {
+                    System.err.println("[tmp-cleanup] 삭제 실패: " + entry + " - " + e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("[tmp-cleanup] 임시 폴더 조회 실패: " + e.getMessage());
+            return;
+        }
+        if (removed > 0) {
+            System.out.println("[tmp-cleanup] 오래된 임시 파일/폴더 " + removed + "개 삭제");
         }
     }
 
@@ -1176,13 +1263,21 @@ public class SbomFileService {
 
         try {
             if (lowerName.endsWith(".zip")) {
+                // 예전엔 압축 해제 폴더와 생성 SBOM을 지우지 않아서 분석할 때마다 /tmp에 쌓였다.
                 Path extractDir = Files.createTempDirectory("sbom-extract-");
-                unzipSafely(Path.of(filePath), extractDir);
-
-                Path generatedSbom = Files.createTempFile("syft-sbom-", ".json");
-                runSyft(extractDir, generatedSbom);
-                saveComponents(generatedSbom.toString(), fileSeq);
-                return runGrype(generatedSbom.toString(), fileSeq);
+                Path generatedSbom = null;
+                try {
+                    unzipSafely(Path.of(filePath), extractDir);
+                    generatedSbom = Files.createTempFile("syft-sbom-", ".json");
+                    runSyft(extractDir, generatedSbom);
+                    saveComponents(generatedSbom.toString(), fileSeq);
+                    return runGrype(generatedSbom.toString(), fileSeq);
+                } finally {
+                    if (generatedSbom != null) {
+                        Files.deleteIfExists(generatedSbom);
+                    }
+                    deleteDirectoryQuietly(extractDir);
+                }
             }
 
             // 의존성 파일(lock 파일, pom.xml, .jar 등)은 SBOM이 아니므로 Syft로 SBOM을 먼저 만든다.
@@ -1402,6 +1497,7 @@ public class SbomFileService {
                     vulnerability.path("fix").path("versions")
                             .path(0).asText("")
             );
+            applyRiskScores(result, match);
             scanResultRepository.save(result);
             scanCount++;
         }
@@ -1498,6 +1594,67 @@ public class SbomFileService {
         }
 
         return license.path("name").asText("");
+    }
+
+    // Grype 결과의 위험도 점수(CVSS·EPSS·KEV)를 ScanResult에 옮긴다. 값이 바뀌었으면 true.
+    // GHSA 등은 점수가 relatedVulnerabilities(NVD) 쪽에만 있는 경우가 있어서 둘 다 본다.
+    private boolean applyRiskScores(ScanResult result, JsonNode match) {
+        List<JsonNode> sources = new ArrayList<>();
+        sources.add(match.path("vulnerability"));
+        match.path("relatedVulnerabilities").forEach(sources::add);
+
+        Double bestScore = null;
+        String bestVersion = null;
+        double bestVersionNum = -1;
+        Double epss = null;
+        boolean kev = false;
+
+        for (JsonNode source : sources) {
+            for (JsonNode cvss : source.path("cvss")) {
+                double score = cvss.path("metrics").path("baseScore").asDouble(-1);
+                if (score < 0 || score > 10) {
+                    continue;
+                }
+                String version = cvss.path("version").asText("");
+                double versionNum = parseCvssVersion(version);
+                boolean better = bestScore == null
+                        || versionNum > bestVersionNum
+                        || (versionNum == bestVersionNum && score > bestScore);
+                if (better) {
+                    bestScore = score;
+                    bestVersion = version.isBlank() ? null : version;
+                    bestVersionNum = versionNum;
+                }
+            }
+            for (JsonNode e : source.path("epss")) {
+                double value = e.path("epss").asDouble(-1);
+                if (value >= 0 && (epss == null || value > epss)) {
+                    epss = value;
+                }
+            }
+            if (source.path("knownExploited").isArray() && source.path("knownExploited").size() > 0) {
+                kev = true;
+            }
+        }
+
+        String kevYn = kev ? "Y" : "N";
+        boolean changed = !Objects.equals(result.getCvssScore(), bestScore)
+                || !Objects.equals(result.getCvssVersion(), bestVersion)
+                || !Objects.equals(result.getEpssScore(), epss)
+                || !Objects.equals(result.getKevYn(), kevYn);
+        result.setCvssScore(bestScore);
+        result.setCvssVersion(bestVersion);
+        result.setEpssScore(epss);
+        result.setKevYn(kevYn);
+        return changed;
+    }
+
+    private static double parseCvssVersion(String version) {
+        try {
+            return Double.parseDouble(version);
+        } catch (NumberFormatException e) {
+            return 0;
+        }
     }
 
     private String findCveId(JsonNode match) {
@@ -1806,15 +1963,18 @@ public class SbomFileService {
         try {
             String grypeTarget = prepareMonitoringScanTarget(filePath, sbomFile.getFileNm(), tempPaths).toString();
 
-            // 기존 vulnId 목록
-            Set<String> existingIds = scanResultRepository.findByFileSeq(sbomFile.getFileSeq())
-                    .stream()
-                    .map(ScanResult::getVulnId)
-                    .filter(id -> id != null && !id.isBlank())
-                    .collect(Collectors.toSet());
+            List<ScanResult> existingResults = scanResultRepository.findByFileSeq(sbomFile.getFileSeq());
 
-            // Grype 재실행 → 새 취약점만 필터링
-            List<ScanResult> newResults = runGrypeForMonitoring(grypeTarget, sbomFile.getFileSeq(), existingIds);
+            // Grype 재실행 → 새 취약점은 newResults로, 이미 있는 취약점은 점수(CVSS·EPSS·KEV)만 갱신
+            List<ScanResult> updatedResults = new ArrayList<>();
+            List<ScanResult> newResults = runGrypeForMonitoring(
+                    grypeTarget, sbomFile.getFileSeq(), existingResults, updatedResults);
+
+            if (!updatedResults.isEmpty()) {
+                // 점수 갱신은 알림 대상이 아님 (예전 기록에 점수 채우기 / EPSS·KEV 변화 반영)
+                scanResultRepository.saveAll(updatedResults);
+                System.out.println("[모니터링] fileSeq=" + sbomFile.getFileSeq() + " 점수 갱신 " + updatedResults.size() + "건");
+            }
 
             if (!newResults.isEmpty()) {
                 scanResultRepository.saveAll(newResults);
@@ -1877,7 +2037,18 @@ public class SbomFileService {
         return source;
     }
 
-    private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, Set<String> existingIds) throws Exception {
+    // updatedOut: 이미 저장된 취약점 중 점수가 바뀐(또는 처음 채워진) 것을 담아서 돌려준다.
+    private List<ScanResult> runGrypeForMonitoring(String sbomPath, Long fileSeq, List<ScanResult> existingResults,
+                                                   List<ScanResult> updatedOut) throws Exception {
+        Set<String> existingIds = existingResults.stream()
+                .map(ScanResult::getVulnId)
+                .filter(id -> id != null && !id.isBlank())
+                .collect(Collectors.toSet());
+        // 같은 CVE가 여러 패키지에 걸릴 수 있어서 패키지까지 포함한 키로 기존 행을 찾는다.
+        Map<String, List<ScanResult>> existingByVulnId = existingResults.stream()
+                .filter(r -> r.getVulnId() != null && !r.getVulnId().isBlank())
+                .collect(Collectors.groupingBy(ScanResult::getVulnId));
+
         // 예전엔 종료 코드를 안 보고 결과를 파싱해서, 실패하면 JSON 파싱 오류로만 보였다.
         String output = runGrypeScan(sbomPath);
 
@@ -1890,7 +2061,19 @@ public class SbomFileService {
         for (JsonNode match : matches) {
             JsonNode vulnerability = match.path("vulnerability");
             String vulnId = vulnerability.path("id").asText("");
-            if (existingIds.contains(vulnId)) continue; // 이미 알고 있는 취약점
+            if (existingIds.contains(vulnId)) {
+                // 이미 알고 있는 취약점 → 새 알림은 안 보내고 점수만 갱신
+                String pkgName = match.path("artifact").path("name").asText();
+                String pkgVersion = match.path("artifact").path("version").asText();
+                for (ScanResult known : existingByVulnId.getOrDefault(vulnId, List.of())) {
+                    boolean samePackage = Objects.equals(known.getPkgName(), pkgName)
+                            && Objects.equals(known.getPkgVersion(), pkgVersion);
+                    if (samePackage && applyRiskScores(known, match) && !updatedOut.contains(known)) {
+                        updatedOut.add(known);
+                    }
+                }
+                continue;
+            }
 
             ScanResult result = new ScanResult();
             result.setFileSeq(fileSeq);
@@ -1902,6 +2085,7 @@ public class SbomFileService {
             result.setPkgVersion(match.path("artifact").path("version").asText());
             result.setSeverity(vulnerability.path("severity").asText());
             result.setFixedVer(vulnerability.path("fix").path("versions").path(0).asText(""));
+            applyRiskScores(result, match);
             newResults.add(result);
         }
         return newResults;

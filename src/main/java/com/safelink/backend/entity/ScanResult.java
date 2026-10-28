@@ -43,6 +43,25 @@ public class ScanResult {
     @Column(name = "FIXED_VER")
     private String fixedVer;
 
+    // ── 위험도 점수 (2026-10-28 추가, sql/2026-10-28_scan_result_scores.sql) ──
+    // 예전 분석 기록은 NULL → 매일 모니터링 재검사 때 원본이 남아 있으면 채워진다.
+
+    // CVSS 기본 점수(0~10). 출처가 여러 개면 가장 최신 CVSS 버전, 같은 버전이면 높은 점수
+    @Column(name = "CVSS_SCORE")
+    private Double cvssScore;
+
+    // 위 점수의 CVSS 버전 (예: "3.1", "4.0")
+    @Column(name = "CVSS_VERSION")
+    private String cvssVersion;
+
+    // EPSS: 앞으로 30일 안에 실제로 악용될 확률 (0~1)
+    @Column(name = "EPSS_SCORE")
+    private Double epssScore;
+
+    // KEV: 미국 CISA가 "실제 악용 중"으로 등록한 취약점이면 Y, 아니면 N
+    @Column(name = "KEV_YN")
+    private String kevYn;
+
     @Column(name = "SCAN_DT")
     private LocalDateTime scanDt;
 
