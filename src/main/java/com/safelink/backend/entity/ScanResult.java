@@ -3,6 +3,7 @@ package com.safelink.backend.entity;
 import jakarta.persistence.*;
 import lombok.Getter;
 import lombok.Setter;
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
 @Entity
@@ -42,6 +43,10 @@ public class ScanResult {
 
     @Column(name = "FIXED_VER")
     private String fixedVer;
+
+    // CVSS 기본 점수(0.0~10.0). 점수를 못 구한 취약점이나 이 컬럼이 생기기 전 결과는 null.
+    @Column(name = "CVSS_SCORE", precision = 3, scale = 1)
+    private BigDecimal cvssScore;
 
     @Column(name = "SCAN_DT")
     private LocalDateTime scanDt;

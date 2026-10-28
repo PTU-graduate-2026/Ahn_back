@@ -27,6 +27,8 @@ import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -1398,10 +1400,8 @@ public class SbomFileService {
             result.setPkgType(match.path("artifact").path("type").asText(""));
             result.setPkgVersion(match.path("artifact").path("version").asText());
             result.setSeverity(vulnerability.path("severity").asText());
-            result.setFixedVer(
-                    vulnerability.path("fix").path("versions")
-                            .path(0).asText("")
-            );
+            result.setCvssScore(extractCvssScore(match));
+            result.setFixedVer(pickFixedVersion(vulnerability, result.getPkgVersion()));
             scanResultRepository.save(result);
             scanCount++;
         }
@@ -1498,6 +1498,81 @@ public class SbomFileService {
         }
 
         return license.path("name").asText("");
+    }
+
+    // Grype는 한 취약점에 계열별 수정 버전을 여러 개 줄 수 있다(예: PHP 8.2.35, 8.3.36, 8.4.27, 8.5.12).
+    // 예전엔 첫 번째만 저장해서 PHP 8.3.30에게 "8.2.35 이상"(낮은 버전)을 안내하는 문제가 있었다.
+    // 선택 규칙:
+    //   1) 현재 버전과 같은 계열(major.minor)의 수정 버전이 있으면 그중 가장 낮은 것
+    //   2) 없으면 현재 버전보다 높은 수정 버전 중 가장 낮은 것
+    //   3) 그것도 없으면 첫 번째 값 (수정 버전이 없으면 빈 문자열)
+    private String pickFixedVersion(JsonNode vulnerability, String currentVersion) {
+        List<String> versions = new ArrayList<>();
+        for (JsonNode node : vulnerability.path("fix").path("versions")) {
+            String value = node.asText("").trim();
+            if (!value.isEmpty()) versions.add(value);
+        }
+        if (versions.isEmpty()) return "";
+        if (versions.size() == 1 || currentVersion == null || currentVersion.isBlank()) {
+            return versions.get(0);
+        }
+
+        String currentBranch = majorMinor(currentVersion);
+        String sameBranch = null;
+        String nextHigher = null;
+        for (String candidate : versions) {
+            if (majorMinor(candidate).equals(currentBranch)
+                    && (sameBranch == null || compareVersions(candidate, sameBranch) < 0)) {
+                sameBranch = candidate;
+            }
+            if (compareVersions(candidate, currentVersion) > 0
+                    && (nextHigher == null || compareVersions(candidate, nextHigher) < 0)) {
+                nextHigher = candidate;
+            }
+        }
+        if (sameBranch != null) return sameBranch;
+        if (nextHigher != null) return nextHigher;
+        return versions.get(0);
+    }
+
+    // "8.3.30" -> "8.3" (숫자가 아닌 문자가 나오면 거기까지만 본다)
+    private String majorMinor(String version) {
+        String[] parts = version.split("\\.");
+        int major = parseVersionPart(parts.length > 0 ? parts[0] : "0");
+        int minor = parseVersionPart(parts.length > 1 ? parts[1] : "0");
+        return major + "." + minor;
+    }
+
+    // Grype 결과에서 CVSS 기본 점수를 뽑는다.
+    // 점수는 CVSS 버전·출처(NVD, GitHub 등)마다 다를 수 있어서 규칙을 하나로 고정한다:
+    //   1) 취약점 본문과 relatedVulnerabilities의 cvss 항목을 모두 모은다.
+    //   2) CVSS 3.x 이상 항목이 있으면 그중 가장 높은 baseScore, 없으면 전체 중 가장 높은 baseScore.
+    // 점수가 하나도 없으면 null (화면에서는 점수 없이 위험도 등급만 보여준다).
+    private BigDecimal extractCvssScore(JsonNode match) {
+        List<JsonNode> entries = new ArrayList<>();
+        match.path("vulnerability").path("cvss").forEach(entries::add);
+        for (JsonNode related : match.path("relatedVulnerabilities")) {
+            related.path("cvss").forEach(entries::add);
+        }
+
+        double bestModern = -1;
+        double bestAny = -1;
+        for (JsonNode entry : entries) {
+            JsonNode scoreNode = entry.path("metrics").path("baseScore");
+            if (!scoreNode.isNumber()) continue;
+            double score = scoreNode.asDouble();
+            if (score < 0 || score > 10) continue;
+
+            bestAny = Math.max(bestAny, score);
+            String version = entry.path("version").asText("");
+            if (!version.isEmpty() && !version.startsWith("2")) {
+                bestModern = Math.max(bestModern, score);
+            }
+        }
+
+        double chosen = bestModern >= 0 ? bestModern : bestAny;
+        if (chosen < 0) return null;
+        return BigDecimal.valueOf(chosen).setScale(1, RoundingMode.HALF_UP);
     }
 
     private String findCveId(JsonNode match) {
@@ -1901,7 +1976,8 @@ public class SbomFileService {
             result.setPkgType(match.path("artifact").path("type").asText(""));
             result.setPkgVersion(match.path("artifact").path("version").asText());
             result.setSeverity(vulnerability.path("severity").asText());
-            result.setFixedVer(vulnerability.path("fix").path("versions").path(0).asText(""));
+            result.setCvssScore(extractCvssScore(match));
+            result.setFixedVer(pickFixedVersion(vulnerability, result.getPkgVersion()));
             newResults.add(result);
         }
         return newResults;

@@ -105,6 +105,7 @@ CREATE TABLE `scan_result` (
   `pkg_name` varchar(255) DEFAULT NULL,
   `pkg_type` varchar(255) DEFAULT NULL,
   `pkg_version` varchar(255) DEFAULT NULL,
+  `cvss_score` decimal(3,1) DEFAULT NULL,
   `scan_dt` datetime(6) DEFAULT NULL,
   `severity` varchar(255) DEFAULT NULL,
   `source` varchar(255) DEFAULT NULL,
