@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.safelink.backend.dto.ApiResponse;
 import com.safelink.backend.exception.FileAccessDeniedException;
+import com.safelink.backend.exception.FixZipException;
 import com.safelink.backend.entity.SbomComponent;
 import com.safelink.backend.entity.SbomFile;
 import com.safelink.backend.entity.ScanResult;
@@ -18,6 +19,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -842,13 +845,13 @@ public class SbomFileService {
 
             String originalName = safeText(sbomFile.getFileNm()).toLowerCase();
             if (!originalName.endsWith(".zip")) {
-                throw new IllegalArgumentException("ZIP 업로드 파일만 자동 수정 ZIP을 만들 수 있습니다.");
+                throw new FixZipException("ZIP 업로드 파일만 자동 수정 ZIP을 만들 수 있습니다.");
             }
 
             Map<String, String> npmFixVersions = getBestFixVersions(fileSeq, Set.of("npm"));
             Map<String, String> javaFixVersions = getBestFixVersions(fileSeq, Set.of("java", "java-archive"));
             if (npmFixVersions.isEmpty() && javaFixVersions.isEmpty()) {
-                throw new IllegalArgumentException("자동 수정 가능한 취약점이 없습니다.");
+                throw new FixZipException("자동 수정 가능한 취약점이 없습니다.");
             }
 
             Path extractDir = Files.createTempDirectory("sbom-fix-source-");
@@ -858,7 +861,7 @@ public class SbomFileService {
             int changedFiles = applyNpmFixes(extractDir, npmFixVersions);
             changedFiles += applyMavenFixes(extractDir, javaFixVersions);
             if (changedFiles == 0) {
-                throw new IllegalArgumentException("수정할 package.json, package-lock.json 또는 pom.xml을 찾지 못했습니다.");
+                throw new FixZipException("수정할 package.json, package-lock.json 또는 pom.xml을 찾지 못했습니다.");
             }
 
             // GitHub PR 경로는 대상 저장소의 GitHub Actions에서 설치/빌드를 검증받을 수 있지만,
@@ -880,9 +883,11 @@ public class SbomFileService {
             zipDirectory(extractDir, outputZip);
             fixedZipOnError = null; // 정상 완료 → 지우지 않고 돌려줌
             return outputZip;
-        } catch (FileAccessDeniedException e) {
-            // 소유권 오류는 그대로 던져서 GlobalExceptionHandler가 403으로 응답하게 한다.
-            // (아래 catch (Exception e)에 잡히면 500으로 뭉개져서 구분이 안 됨)
+        } catch (FileAccessDeniedException | FixZipException e) {
+            // 소유권 오류(403)와 "수정할 게 없음" 같은 사용자 안내용 오류(400)는 그대로 던져서
+            // GlobalExceptionHandler가 메시지를 담아 응답하게 한다.
+            // (아래 catch (Exception e)에 잡히면 500으로 뭉개지고, server.error.include-message=never라
+            //  프론트에는 이유 없이 "만들지 못했습니다"만 보였음)
             throw e;
         } catch (Exception e) {
             // 이 catch가 예외를 조용히 감싸기만 하고 로그를 안 남겨서, 정확히 어느 단계에서
@@ -910,7 +915,7 @@ public class SbomFileService {
     private static final List<String> TEMP_PREFIXES = List.of(
             "sbom-extract-", "syft-sbom-", "sbom-dependency-", "sbom-converted-", "sbom-yaml-",
             "sbom-fix-source-", "sbom-fix-scan-", "fixed-", "grype-out-", "grype-err-",
-            "sbom-monitor-", "syft-monitor-"
+            "sbom-monitor-", "syft-monitor-", "syft-log-"
     );
     // 분석·다운로드가 이보다 오래 걸리는 일은 없으므로 그보다 오래된 것만 지운다.
     private static final long STALE_TEMP_AGE_MS = TimeUnit.HOURS.toMillis(6);
@@ -1242,6 +1247,22 @@ public class SbomFileService {
         }
     }
 
+    // 분석은 서버 메모리 안의 백그라운드 작업이라, 분석 도중 서버가 꺼지면(배포 재시작 등) 그 작업은 사라지고
+    // DB 상태만 ANALYZING으로 영원히 남는다 → 로딩 화면 무한 대기, 삭제·다시 분석 불가.
+    // 서버가 뜬 직후에는 실제로 돌고 있는 분석이 하나도 없으므로, 남아 있는 ANALYZING은 전부 중단된 것으로 보고 FAILED 처리한다.
+    // (서버 1대 구조 전제. 여러 대로 늘리면 다른 서버가 돌리는 분석까지 FAILED로 바꾸므로 다른 방식이 필요)
+    @EventListener(ApplicationReadyEvent.class)
+    public void failInterruptedAnalyses() {
+        List<SbomFile> interrupted = sbomFileRepository.findByStatus("ANALYZING");
+        if (interrupted.isEmpty()) {
+            return;
+        }
+        interrupted.forEach(file -> file.setStatus("FAILED"));
+        sbomFileRepository.saveAll(interrupted);
+        System.out.println("[startup] 서버 재시작으로 중단된 분석 " + interrupted.size() + "건을 FAILED로 변경: "
+                + interrupted.stream().map(SbomFile::getFileSeq).toList());
+    }
+
     private void analyzeFileInBackground(String filePath, String originalName, Long fileSeq) {
         try {
             analyzeFile(filePath, originalName, fileSeq);
@@ -1396,10 +1417,9 @@ public class SbomFileService {
                 "-o",
                 "cyclonedx-json=" + output
         );
-        pb.redirectErrorStream(true);
-        Process process = pb.start();
-        String log = readProcessOutput(process.getInputStream());
-        int exitCode = process.waitFor();
+        SyftRun run = runSyftProcess(pb);
+        String log = run.log();
+        int exitCode = run.exitCode();
 
         if (exitCode != 0 || Files.size(output) == 0) {
             System.err.println("[SBOM] syft convert 실패(exit=" + exitCode + "): " + log);
@@ -1462,13 +1482,33 @@ public class SbomFileService {
                 "-o",
                 "cyclonedx-json=" + outputSbomPath
         );
-        pb.redirectErrorStream(true);
-        Process process = pb.start();
-        String output = readProcessOutput(process.getInputStream());
-        int exitCode = process.waitFor();
+        SyftRun run = runSyftProcess(pb);
+        if (run.exitCode() != 0) {
+            throw new RuntimeException("Syft 실행 실패: " + run.log());
+        }
+    }
 
-        if (exitCode != 0) {
-            throw new RuntimeException("Syft 실행 실패: " + output);
+    // Syft 실행 시간 상한. Grype(10분)와 같은 기준 - 넘으면 강제 종료하고 실패로 처리한다.
+    // (예전엔 출력을 끝까지 읽은 뒤 waitFor()만 해서, Syft가 멈추면 분석이 ANALYZING에서 영원히 안 끝났음)
+    private static final long SYFT_TIMEOUT_MINUTES = 10;
+
+    private record SyftRun(int exitCode, String log) {
+    }
+
+    // 출력은 파일로 받는다 - 파이프로 읽으면 읽는 동안 막혀서 타임아웃을 걸 수 없고, 버퍼가 차면 Syft도 멈춘다.
+    private SyftRun runSyftProcess(ProcessBuilder pb) throws IOException, InterruptedException {
+        Path logFile = Files.createTempFile("syft-log-", ".log");
+        try {
+            pb.redirectErrorStream(true);
+            pb.redirectOutput(logFile.toFile());
+            Process process = pb.start();
+            if (!process.waitFor(SYFT_TIMEOUT_MINUTES, TimeUnit.MINUTES)) {
+                process.destroyForcibly();
+                return new SyftRun(-1, "Syft 실행 시간 초과(" + SYFT_TIMEOUT_MINUTES + "분)");
+            }
+            return new SyftRun(process.exitValue(), new String(Files.readAllBytes(logFile)));
+        } finally {
+            Files.deleteIfExists(logFile);
         }
     }
 
