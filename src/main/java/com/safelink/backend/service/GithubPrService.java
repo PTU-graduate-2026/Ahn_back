@@ -443,7 +443,7 @@ public class GithubPrService {
         allFixes.putAll(npmFixVersions);
         allFixes.putAll(javaFixVersions);
 
-        List<ScanResult> results = scanResultRepository.findByFileSeq(fileSeq);
+        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(fileSeq));
         Map<String, ScanResult> bestMatchByPkg = new LinkedHashMap<>();
         for (ScanResult result : results) {
             String fixed = allFixes.get(result.getPkgName());

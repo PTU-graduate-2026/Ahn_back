@@ -110,6 +110,9 @@ CREATE TABLE `scan_result` (
   `severity` varchar(255) DEFAULT NULL,
   `source` varchar(255) DEFAULT NULL,
   `vuln_id` varchar(255) DEFAULT NULL,
+  `cvss_version` varchar(10) DEFAULT NULL,
+  `epss_score` double DEFAULT NULL,
+  `kev_yn` varchar(1) DEFAULT NULL,
   PRIMARY KEY (`result_seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
 

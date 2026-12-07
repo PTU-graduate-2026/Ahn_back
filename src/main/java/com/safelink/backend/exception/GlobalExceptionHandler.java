@@ -17,6 +17,13 @@ public class GlobalExceptionHandler {
                 .body(new ApiResponse(false, e.getMessage()));
     }
 
+    // 수정 ZIP을 만들 수 없는 사유(수정 가능한 취약점 없음 등) - 400, 메시지를 그대로 보여준다.
+    @ExceptionHandler(FixZipException.class)
+    public ResponseEntity<ApiResponse> handleFixZip(FixZipException e) {
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(new ApiResponse(false, e.getMessage()));
+    }
+
     // GitHub PR 생성 흐름에서 발생한, 사용자에게 그대로 보여줘도 되는 에러.
     @ExceptionHandler(GithubApiException.class)
     public ResponseEntity<ApiResponse> handleGithubApiException(GithubApiException e) {

@@ -23,7 +23,7 @@
 - **Language / Framework:** Java 17, Spring Boot 3.4, Spring Security, Spring Data JPA
 - **DB / Cache:** MariaDB, Redis (Spring Session)
 - **분석 도구:** Syft, Grype (컨테이너 이미지에 포함)
-- **Infra:** Docker, Docker Compose, AWS EC2, Jenkins(프론트 배포)
+- **Infra / CI·CD:** Docker, Docker Compose, AWS EC2, GitHub Actions (main 브랜치 푸시 시 EC2 자동 배포)
 - **문서화·테스트:** Swagger(OpenAPI), JUnit
 
 ## 아키텍처

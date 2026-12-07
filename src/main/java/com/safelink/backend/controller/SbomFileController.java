@@ -4,18 +4,23 @@ import com.safelink.backend.dto.ApiResponse;
 import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.swagger.v3.oas.annotations.tags.Tag;
+import com.safelink.backend.service.ReportMailService;
 import com.safelink.backend.service.SbomFileDeleteService;
 import com.safelink.backend.service.SbomFileService;
 import jakarta.servlet.http.HttpSession;
 import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.core.io.FileSystemResource;
+import org.springframework.core.io.InputStreamResource;
 import org.springframework.core.io.Resource;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 
 @RestController
 @RequestMapping("/api")
@@ -27,6 +32,9 @@ public class SbomFileController {
 
     @Autowired
     private SbomFileDeleteService sbomFileDeleteService;
+
+    @Autowired
+    private ReportMailService reportMailService;
 
     // 세션에 로그인 시 저장해둔 membSeq를 꺼낸다.
     // /api/** 요청은 AuthInterceptor가 이미 세션 존재를 검증했으므로 여기선 null이 아니어야 정상이다.
@@ -93,14 +101,34 @@ public class SbomFileController {
         return sbomFileService.getPolicyResult(fileSeq, requireMembSeq(session));
     }
 
+    @Operation(summary = "분석 결과 메일 보내기", description = "프론트에서 만든 PDF 보고서를 첨부해 로그인한 본인 이메일로 보냅니다. 회원당 1분에 한 번만 보낼 수 있습니다.")
+    @PostMapping("/files/{fileSeq}/report-mail")
+    public ApiResponse sendReportMail(
+            @Parameter(description = "파일 번호") @PathVariable Long fileSeq,
+            @Parameter(description = "첨부할 PDF 보고서") @RequestParam("report") MultipartFile report,
+            HttpSession session) {
+        return reportMailService.sendReportMail(fileSeq, requireMembSeq(session), report);
+    }
+
     @Operation(summary = "수정 ZIP 다운로드", description = "package.json, package-lock.json, pom.xml 등 자동 수정 가능한 의존성 버전을 반영한 ZIP 파일을 다운로드합니다.")
     @GetMapping("/files/{fileSeq}/fixed-zip")
     public ResponseEntity<Resource> downloadFixedZip(@Parameter(description = "파일 번호") @PathVariable Long fileSeq, HttpSession session) {
         Path fixedZipPath = sbomFileService.createFixedZip(fileSeq, requireMembSeq(session));
-        Resource resource = new FileSystemResource(fixedZipPath);
+        // 결과 ZIP은 임시 파일이라 응답을 다 보낸 뒤 지운다.
+        // DELETE_ON_CLOSE: 스프링이 응답 스트림을 다 쓰고(또는 중간에 끊겨도) 닫을 때 파일이 삭제됨
+        long size;
+        InputStream zipStream;
+        try {
+            size = Files.size(fixedZipPath);
+            zipStream = Files.newInputStream(fixedZipPath, StandardOpenOption.DELETE_ON_CLOSE);
+        } catch (IOException e) {
+            throw new RuntimeException("수정된 ZIP을 읽지 못했습니다.", e);
+        }
+        Resource resource = new InputStreamResource(zipStream);
 
         return ResponseEntity.ok()
                 .contentType(MediaType.APPLICATION_OCTET_STREAM)
+                .contentLength(size)
                 .header(
                         HttpHeaders.CONTENT_DISPOSITION,
                         "attachment; filename=\"" + fixedZipPath.getFileName() + "\""
