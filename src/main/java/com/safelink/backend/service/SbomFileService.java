@@ -425,10 +425,12 @@ public class SbomFileService {
     public ApiResponse getFiles(Long membSeq) {
         List<SbomFile> files = findFilesForMember(membSeq);
         List<Map<String, Object>> fileList = new ArrayList<>();
+        Map<Long, List<ScanResult>> resultsByFile = loadResultsByFile(fileSeqsOf(files));
+        Map<Long, List<SbomComponent>> componentsByFile = loadComponentsByFile(fileSeqsOf(files));
 
         for (SbomFile file : files) {
-            List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(file.getFileSeq()));
-            List<SbomComponent> components = sbomComponentRepository.findByFileSeq(file.getFileSeq());
+            List<ScanResult> results = resultsByFile.getOrDefault(file.getFileSeq(), List.of());
+            List<SbomComponent> components = componentsByFile.getOrDefault(file.getFileSeq(), List.of());
 
             Map<String, Object> item = new LinkedHashMap<>();
             item.put("fileSeq", file.getFileSeq());
@@ -456,15 +458,13 @@ public class SbomFileService {
 
     public ApiResponse getDashboardSummary(Long membSeq) {
         List<SbomFile> files = findFilesForMember(membSeq);
-        Set<Long> fileSeqs = files.stream()
-                .map(SbomFile::getFileSeq)
-                .collect(Collectors.toSet());
-        List<ScanResult> allResults = ScanResultDedup.dedupe(scanResultRepository.findAll().stream()
-                .filter(result -> fileSeqs.contains(result.getFileSeq()))
-                .collect(Collectors.toList()));
-        List<SbomComponent> allComponents = sbomComponentRepository.findAll().stream()
-                .filter(component -> fileSeqs.contains(component.getFileSeq()))
+        // 내 파일들의 취약점·구성요소만 쿼리 2번으로 가져온다. (예전: findAll()로 전체 회원 데이터를 읽고 자바에서 거름)
+        Map<Long, List<ScanResult>> resultsByFile = loadResultsByFile(fileSeqsOf(files));
+        Map<Long, List<SbomComponent>> componentsByFile = loadComponentsByFile(fileSeqsOf(files));
+        List<ScanResult> allResults = resultsByFile.values().stream()
+                .flatMap(List::stream)
                 .collect(Collectors.toList());
+        int totalComponents = componentsByFile.values().stream().mapToInt(List::size).sum();
         List<Map<String, Object>> latestFiles = new ArrayList<>();
         List<Map<String, Object>> riskyFiles = new ArrayList<>();
 
@@ -476,12 +476,17 @@ public class SbomFileService {
         long failedCount = files.stream().filter(file -> "FAILED".equalsIgnoreCase(file.getStatus())).count();
         long analyzingCount = files.stream().filter(file -> "ANALYZING".equalsIgnoreCase(file.getStatus())).count();
 
-        for (int i = 0; i < Math.min(5, files.size()); i++) {
-            latestFiles.add(buildFileSummary(files.get(i)));
-        }
+        // 파일별 요약은 한 번만 만든다. (예전: 최신 5개용 + 위험도 정렬용으로 파일마다 두 번 계산)
+        List<Map<String, Object>> summaries = files.stream()
+                .map(file -> buildFileSummary(
+                        file,
+                        resultsByFile.getOrDefault(file.getFileSeq(), List.of()),
+                        componentsByFile.getOrDefault(file.getFileSeq(), List.of())))
+                .collect(Collectors.toList());
 
-        files.stream()
-                .map(this::buildFileSummary)
+        latestFiles.addAll(summaries.subList(0, Math.min(5, summaries.size())));
+
+        summaries.stream()
                 .sorted((left, right) -> Long.compare(
                         ((Number) right.get("riskScore")).longValue(),
                         ((Number) left.get("riskScore")).longValue()
@@ -494,7 +499,7 @@ public class SbomFileService {
         data.put("doneCount", doneCount);
         data.put("failedCount", failedCount);
         data.put("analyzingCount", analyzingCount);
-        data.put("totalComponents", allComponents.size());
+        data.put("totalComponents", totalComponents);
         data.put("totalFindings", allResults.size());
         data.put("criticalCount", criticalCount);
         data.put("highCount", highCount);
@@ -516,9 +521,29 @@ public class SbomFileService {
         return sbomFileRepository.findByMembSeqOrderByUploadDtDesc(membSeq);
     }
 
-    private Map<String, Object> buildFileSummary(SbomFile file) {
-        List<ScanResult> results = ScanResultDedup.dedupe(scanResultRepository.findByFileSeq(file.getFileSeq()));
-        List<SbomComponent> components = sbomComponentRepository.findByFileSeq(file.getFileSeq());
+    private static List<Long> fileSeqsOf(List<SbomFile> files) {
+        return files.stream().map(SbomFile::getFileSeq).collect(Collectors.toList());
+    }
+
+    // 파일 여러 개의 취약점을 쿼리 한 번으로 가져와 파일별로 묶는다. (파일마다 조회하던 N+1 제거)
+    // 중복 제거 기준에 파일 번호가 들어 있어서, 한꺼번에 dedupe해도 파일별로 하던 것과 결과가 같다.
+    private Map<Long, List<ScanResult>> loadResultsByFile(List<Long> fileSeqs) {
+        if (fileSeqs.isEmpty()) {
+            return Map.of();
+        }
+        return ScanResultDedup.dedupe(scanResultRepository.findByFileSeqIn(fileSeqs)).stream()
+                .collect(Collectors.groupingBy(ScanResult::getFileSeq));
+    }
+
+    private Map<Long, List<SbomComponent>> loadComponentsByFile(List<Long> fileSeqs) {
+        if (fileSeqs.isEmpty()) {
+            return Map.of();
+        }
+        return sbomComponentRepository.findByFileSeqIn(fileSeqs).stream()
+                .collect(Collectors.groupingBy(SbomComponent::getFileSeq));
+    }
+
+    private Map<String, Object> buildFileSummary(SbomFile file, List<ScanResult> results, List<SbomComponent> components) {
         long criticalCount = countSeverity(results, "Critical");
         long highCount = countSeverity(results, "High");
         long mediumCount = countSeverity(results, "Medium");
