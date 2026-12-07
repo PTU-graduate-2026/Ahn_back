@@ -76,7 +76,8 @@ CREATE TABLE `sbom_component` (
   `pkg_name` varchar(255) DEFAULT NULL,
   `pkg_type` varchar(255) DEFAULT NULL,
   `pkg_version` varchar(255) DEFAULT NULL,
-  PRIMARY KEY (`component_seq`)
+  PRIMARY KEY (`component_seq`),
+  KEY `idx_sbom_component_file_seq` (`file_seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
 
 DROP TABLE IF EXISTS `sbom_file`;
@@ -93,7 +94,8 @@ CREATE TABLE `sbom_file` (
   `repo_branch` varchar(200) DEFAULT NULL,
   `repo_commit_sha` varchar(64) DEFAULT NULL,
   `prev_file_seq` bigint(20) DEFAULT NULL,
-  PRIMARY KEY (`file_seq`)
+  PRIMARY KEY (`file_seq`),
+  KEY `idx_sbom_file_memb_upload` (`memb_seq`,`upload_dt`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
 
 DROP TABLE IF EXISTS `scan_result`;
@@ -113,7 +115,8 @@ CREATE TABLE `scan_result` (
   `cvss_version` varchar(10) DEFAULT NULL,
   `epss_score` double DEFAULT NULL,
   `kev_yn` varchar(1) DEFAULT NULL,
-  PRIMARY KEY (`result_seq`)
+  PRIMARY KEY (`result_seq`),
+  KEY `idx_scan_result_file_seq` (`file_seq`)
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1 COLLATE=latin1_swedish_ci;
 
 DROP TABLE IF EXISTS `vuln_list`;
