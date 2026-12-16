@@ -15,6 +15,8 @@ import com.safelink.backend.Repository.SbomFileRepository;
 import com.safelink.backend.Repository.ScanResultRepository;
 import com.safelink.backend.entity.Member;
 import com.safelink.backend.service.fix.DependencyFixPatcher;
+import com.safelink.backend.service.policy.PolicyEvaluation;
+import com.safelink.backend.service.policy.PolicyEvaluator;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.SimpleMailMessage;
@@ -53,6 +55,9 @@ import java.util.concurrent.CompletableFuture;
 
 @Service
 public class SbomFileService {
+
+    @Autowired
+    private PolicyEvaluator policyEvaluator;
 
     @Autowired
     private SbomFileRepository sbomFileRepository;
@@ -583,12 +588,12 @@ public class SbomFileService {
                 : "통과 (취약점 " + findingCount + "건)";
     }
 
-    private static String passSummary(int findingCount) {
+    private String passSummary(int findingCount) {
         if (findingCount == 0) {
-            return "현재 기본 정책 기준을 통과했습니다.";
+            return "현재 정책 기준을 통과했습니다.";
         }
-        return "취약점 " + findingCount + "건이 있지만 배포 차단·검토 기준(Critical, 금지 패키지, High 5건 이상, "
-                + "주의 라이선스, 수정 버전 없음)에는 해당하지 않습니다. 가능하면 수정 버전으로 올리는 것을 권장합니다.";
+        return "취약점 " + findingCount + "건이 있지만 배포 차단·검토 기준에는 해당하지 않습니다. "
+                + "가능하면 수정 버전으로 올리는 것을 권장합니다.";
     }
 
     private Map<String, Object> buildPolicySummary(String status, List<ScanResult> results, List<SbomComponent> components) {
@@ -610,35 +615,18 @@ public class SbomFileService {
             return none;
         }
 
-        long criticalCount = countSeverity(results, "Critical");
-        long highCount = countSeverity(results, "High");
-        long missingFixCount = results.stream()
-                .filter(result -> safeText(result.getFixedVer()).isBlank())
-                .count();
-
-        Set<String> bannedPackages = Set.of("log4j-core@2.14.1", "minimist@0.0.8");
-        boolean hasBannedPackage = components.stream()
-                .map(component -> safeText(component.getPkgName()) + "@" + safeText(component.getPkgVersion()))
-                .anyMatch(bannedPackages::contains);
-
-        boolean hasRiskyLicense = components.stream()
-                .map(component -> safeText(component.getLicense()).toUpperCase())
-                .anyMatch(license -> license.contains("GPL") || license.contains("AGPL") || license.contains("LGPL"));
-
-        String decision;
+        PolicyEvaluation evaluation = policyEvaluator.evaluate(results, components);
+        String decision = evaluation.getDecision();
         String decisionLabel;
         String policySummary;
 
-        if (criticalCount > 0 || hasBannedPackage) {
-            decision = "BLOCK";
+        if (evaluation.isBlock()) {
             decisionLabel = "배포 차단";
-            policySummary = "Critical 취약점 또는 금지 패키지가 있어 배포 전 수정이 필요합니다.";
-        } else if (highCount >= 5 || hasRiskyLicense || missingFixCount > 0) {
-            decision = "REVIEW";
+            policySummary = "차단 기준(Critical, 금지 패키지, 실제 악용 취약점 등)에 걸려 배포 전 수정이 필요합니다.";
+        } else if (evaluation.isReview()) {
             decisionLabel = "검토 필요";
             policySummary = "차단 대상은 아니지만 보안/라이선스 검토가 필요합니다.";
         } else {
-            decision = "PASS";
             decisionLabel = passLabel(results.size(), false);
             policySummary = passSummary(results.size());
         }
@@ -745,91 +733,17 @@ public class SbomFileService {
             none.put("passedRules", List.of());
             return new ApiResponse(true, "정책 판정 조회 성공", none);
         }
-        List<Map<String, Object>> violations = new ArrayList<>();
-        List<Map<String, Object>> passedRules = new ArrayList<>();
+        PolicyEvaluation evaluation = policyEvaluator.evaluate(results, components);
+        List<Map<String, Object>> violations = evaluation.getViolations();
+        List<Map<String, Object>> passedRules = evaluation.getPassedRules();
+        long criticalCount = evaluation.getCriticalCount();
+        long highCount = evaluation.getHighCount();
+        long mediumCount = evaluation.getMediumCount();
+        long missingFixCount = evaluation.getMissingFixCount();
 
-        long criticalCount = countSeverity(results, "Critical");
-        long highCount = countSeverity(results, "High");
-        long mediumCount = countSeverity(results, "Medium");
-        long missingFixCount = results.stream()
-                .filter(result -> safeText(result.getFixedVer()).isBlank())
-                .count();
-
-        Set<String> bannedPackages = Set.of("log4j-core@2.14.1", "minimist@0.0.8");
-        List<String> detectedBannedPackages = components.stream()
-                .map(component -> safeText(component.getPkgName()) + "@" + safeText(component.getPkgVersion()))
-                .filter(bannedPackages::contains)
-                .distinct()
-                .collect(Collectors.toList());
-
-        List<String> riskyLicenses = components.stream()
-                .map(component -> safeText(component.getLicense()))
-                .filter(license -> !license.isBlank())
-                .filter(license -> {
-                    String normalized = license.toUpperCase();
-                    return normalized.contains("GPL") || normalized.contains("AGPL") || normalized.contains("LGPL");
-                })
-                .distinct()
-                .collect(Collectors.toList());
-
-        if (criticalCount > 0) {
-            violations.add(policyItem(
-                    "CRITICAL_VULNERABILITY_BLOCK",
-                    "BLOCK",
-                    "Critical 취약점 발견",
-                    "Critical 취약점 " + criticalCount + "건이 발견되어 배포 차단 대상입니다."
-            ));
-        } else {
-            passedRules.add(policyItem("CRITICAL_VULNERABILITY_BLOCK", "PASS", "Critical 취약점 없음", "Critical 취약점이 발견되지 않았습니다."));
-        }
-
-        if (!detectedBannedPackages.isEmpty()) {
-            violations.add(policyItem(
-                    "BANNED_PACKAGE_BLOCK",
-                    "BLOCK",
-                    "금지 패키지 포함",
-                    "금지 패키지가 포함되어 있습니다: " + String.join(", ", detectedBannedPackages)
-            ));
-        } else {
-            passedRules.add(policyItem("BANNED_PACKAGE_BLOCK", "PASS", "금지 패키지 없음", "현재 기본 금지 패키지는 발견되지 않았습니다."));
-        }
-
-        if (highCount >= 5) {
-            violations.add(policyItem(
-                    "HIGH_VULNERABILITY_REVIEW",
-                    "REVIEW",
-                    "High 취약점 기준 초과",
-                    "High 취약점 " + highCount + "건으로 검토 기준 5건을 초과했습니다."
-            ));
-        } else {
-            passedRules.add(policyItem("HIGH_VULNERABILITY_REVIEW", "PASS", "High 취약점 기준 통과", "High 취약점이 검토 기준 미만입니다."));
-        }
-
-        if (!riskyLicenses.isEmpty()) {
-            violations.add(policyItem(
-                    "RISKY_LICENSE_REVIEW",
-                    "REVIEW",
-                    "주의 라이선스 포함",
-                    "GPL 계열 라이선스가 포함되어 라이선스 검토가 필요합니다: " + String.join(", ", riskyLicenses)
-            ));
-        } else {
-            passedRules.add(policyItem("RISKY_LICENSE_REVIEW", "PASS", "라이선스 정책 통과", "GPL 계열 라이선스가 발견되지 않았습니다."));
-        }
-
-        if (missingFixCount > 0) {
-            violations.add(policyItem(
-                    "MISSING_FIX_VERSION_REVIEW",
-                    "REVIEW",
-                    "수정 버전 미확인 항목 포함",
-                    "수정 가능 버전이 확인되지 않은 취약점 " + missingFixCount + "건은 수동 검토가 필요합니다."
-            ));
-        } else {
-            passedRules.add(policyItem("MISSING_FIX_VERSION_REVIEW", "PASS", "수정 버전 확인 완료", "발견된 취약점에 수정 버전 정보가 포함되어 있습니다."));
-        }
-
-        boolean hasBlock = violations.stream().anyMatch(item -> "BLOCK".equals(item.get("level")));
-        boolean hasReview = violations.stream().anyMatch(item -> "REVIEW".equals(item.get("level")));
-        String decision = hasBlock ? "BLOCK" : hasReview ? "REVIEW" : "PASS";
+        boolean hasBlock = evaluation.isBlock();
+        boolean hasReview = evaluation.isReview();
+        String decision = evaluation.getDecision();
         String decisionLabel = hasBlock ? "배포 차단" : hasReview ? "검토 필요" : passLabel(results.size(), true);
         String summary = hasBlock
                 ? "정책 기준을 위반한 항목이 있어 배포 전 수정이 필요합니다."
@@ -850,15 +764,6 @@ public class SbomFileService {
         data.put("passedRules", passedRules);
 
         return new ApiResponse(true, "정책 판정 조회 성공", data);
-    }
-
-    private Map<String, Object> policyItem(String ruleCode, String level, String title, String message) {
-        Map<String, Object> item = new LinkedHashMap<>();
-        item.put("ruleCode", ruleCode);
-        item.put("level", level);
-        item.put("title", title);
-        item.put("message", message);
-        return item;
     }
 
     // 반환한 ZIP은 임시 파일이다. 호출한 쪽(컨트롤러)이 응답을 보낸 뒤 지운다.
