@@ -21,18 +21,22 @@ TIMEOUT="${ZCS_TIMEOUT:-600}"
 json_get() { python3 -c "import sys,json; d=json.load(sys.stdin); print(d$1)" 2>/dev/null; }
 
 echo "[ZCS] 업로드: $FILE"
-UPLOAD=$(curl -sS -f -H "Authorization: Bearer $ZCS_TOKEN" -F "file=@$FILE" "$ZCS_URL/api/ci/scan")
+UPLOAD=$(curl -sS -H "Authorization: Bearer $ZCS_TOKEN" -F "file=@$FILE" "$ZCS_URL/api/ci/scan" || true)
 FILE_SEQ=$(echo "$UPLOAD" | json_get "['data']['fileSeq']" || true)
 if [ -z "$FILE_SEQ" ]; then
-  echo "[ZCS] 업로드 실패: $UPLOAD" >&2
+  echo "[ZCS] 업로드 실패. 서버 응답: $UPLOAD" >&2
   exit 2
 fi
 
 echo "[ZCS] 분석 대기 (fileSeq=$FILE_SEQ)"
 START=$(date +%s)
 while true; do
-  RES=$(curl -sS -f -H "Authorization: Bearer $ZCS_TOKEN" "$ZCS_URL/api/ci/scan/$FILE_SEQ")
-  STATUS=$(echo "$RES" | json_get "['data']['status']")
+  RES=$(curl -sS -H "Authorization: Bearer $ZCS_TOKEN" "$ZCS_URL/api/ci/scan/$FILE_SEQ")
+  STATUS=$(echo "$RES" | json_get "['data']['status']" || true)
+  if [ -z "$STATUS" ]; then
+    echo "[ZCS] 조회 실패. 서버 응답: $RES" >&2
+    exit 2
+  fi
   [ "$STATUS" != "PENDING" ] && break
   if [ $(( $(date +%s) - START )) -gt "$TIMEOUT" ]; then
     echo "[ZCS] 시간 초과 (${TIMEOUT}초)" >&2
