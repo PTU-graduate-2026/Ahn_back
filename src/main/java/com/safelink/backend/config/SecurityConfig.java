@@ -44,6 +44,8 @@ public class SecurityConfig {
                 .cors(withDefaults()) // ★ 이게 있어야 '나 CORS 허용할 거야!'라고 선언하는 겁니다.
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(csrfTokenRepository)
+                        // CI는 쿠키 세션이 아니라 Bearer 토큰으로 인증하므로 CSRF 대상이 아니다.
+                        .ignoringRequestMatchers("/api/ci/**")
                         .csrfTokenRequestHandler(csrfRequestHandler)
                 )
                 .addFilterAfter(new CsrfCookieFilter(), BasicAuthenticationFilter.class)
