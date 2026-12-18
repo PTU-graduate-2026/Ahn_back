@@ -11,6 +11,9 @@ public class WebConfig implements WebMvcConfigurer {
     @Autowired
     private AuthInterceptor authInterceptor;
 
+    @Autowired
+    private ApiTokenInterceptor apiTokenInterceptor;
+
     @Override
     public void addInterceptors(InterceptorRegistry registry) {
         registry.addInterceptor(authInterceptor)
@@ -23,7 +26,11 @@ public class WebConfig implements WebMvcConfigurer {
                         "/api/password-reset/**",
                         "/api/csrf",
                         // 세션이 이미 만료된 상태에서 로그아웃해도 401이 아니라 정상 응답을 주기 위해 제외
-                        "/api/logout"
+                        "/api/logout",
+                        // CI 호출은 세션 대신 API 토큰으로 인증한다 (아래 ApiTokenInterceptor)
+                        "/api/ci/**"
                 );
+        registry.addInterceptor(apiTokenInterceptor)
+                .addPathPatterns("/api/ci/**");
     }
 }

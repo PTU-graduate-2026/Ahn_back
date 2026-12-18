@@ -1,0 +1,20 @@
+# 사용법: ci/zcs-scan.sh 를 대상 저장소의 ci/ 에 복사하고, 이 파일을 대상 저장소의 .github/workflows/ 에 복사하고
+# 저장소 Settings > Secrets 에 ZCS_TOKEN, ZCS_URL 을 등록한다.
+name: ZCS dependency policy check
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  zcs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run ZCS policy check
+        env:
+          ZCS_URL: ${{ secrets.ZCS_URL }}
+          ZCS_TOKEN: ${{ secrets.ZCS_TOKEN }}
+          ZCS_FAIL_ON: BLOCK      # REVIEW 로 바꾸면 검토 필요도 실패 처리
+        run: |
+          bash ci/zcs-scan.sh package-lock.json   # 또는 pom.xml / requirements.txt
